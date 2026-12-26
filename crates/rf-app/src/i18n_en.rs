@@ -1915,6 +1915,8 @@ pub const EN: &[(&str, &str)] = &[
     ("Boş bırakılırsa MOSAIC_LOCAL_API_TOKEN kullanılır. Belirteç, yerel hub'ın 401 yanıtında ayarlarda kontrol edilir.", "If left empty, MOSAIC_LOCAL_API_TOKEN is used. Check the token in Settings if the local hub answers 401."),
     ("Mosaic uygulama adresini yazın", "Type the Mosaic app address"),
     ("Mosaic yerel API belirtecini yazın", "Type the Mosaic local API token"),
+    ("Mosaic hub kullanılamıyor; klasör diskten listeleniyor.", "Mosaic hub is unavailable; the folder is listed from disk."),
+    ("Mosaic hub belirteci reddedildi. Ayarlar'daki yerel API belirtecini kontrol edin.", "The Mosaic hub rejected the token. Check the local API token in Settings."),
     ("Arama kutusu", "Search box"),
     ("Siyah (OLED)", "Black (OLED)"),
     ("Dizinde aranıyor…", "Searching the index…"),
