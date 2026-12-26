@@ -3,8 +3,8 @@
 //! Projects and classes are cached for about a minute. A tree is kept until the
 //! caller asks to refresh, or until a refresh returns a different `generatedAt`.
 //! Connect failures and HTTP 503 are [`HubError::Unavailable`]; HTTP 401 is
-//! [`HubError::Unauthorized`]. This module does not merge a tree with a folder
-//! listing and does not open SQLite.
+//! [`HubError::Unauthorized`]. Owner matching and listing merge live in
+//! [`crate::merge`]. This module does not open SQLite.
 
 use std::collections::HashMap;
 use std::io::Read;
@@ -226,6 +226,17 @@ impl HubClient {
 
     pub fn classes(&self) -> Result<Vec<HubOwner>, HubError> {
         self.cached_list(false)
+    }
+
+    /// Project or class that owns `path`, using the cached owner lists.
+    pub fn resolve_owner(
+        &self,
+        path: &std::path::Path,
+        files_root: &std::path::Path,
+    ) -> Result<Option<crate::merge::ResolvedOwner>, HubError> {
+        let projects = self.projects()?;
+        let classes = self.classes()?;
+        Ok(crate::merge::resolve_owner(path, files_root, &projects, &classes))
     }
 
     /// Cached tree when one is stored and `refresh` is false.
@@ -539,6 +550,27 @@ mod tests {
         let client = HubClient::new("", "");
         assert_eq!(client.app_url(), DEFAULT_APP_URL);
         assert!(!client.has_token());
+    }
+
+    #[test]
+    fn client_resolves_owner_from_cached_lists() {
+        let mock = MockHub::start();
+        mock.set_route("/api/local-hub/projects", 200, PROJECTS);
+        mock.set_route("/api/local-hub/classes", 200, CLASSES);
+        let client = HubClient::new(mock.url(), "t");
+        let root = std::path::Path::new(r"C:\Users\me\Documents\Mosaic");
+        let alpha = std::path::Path::new(r"C:\Users\me\Documents\Mosaic\Projects\Alpha");
+        let owner = client.resolve_owner(alpha, root).unwrap().unwrap();
+        assert_eq!(owner.owner_id, "p-alpha");
+        assert!(crate::merge::is_owner_root(alpha, &owner));
+        let class = std::path::Path::new(r"C:\Users\me\Documents\Mosaic\Classes\CS101");
+        let class_owner = client.resolve_owner(class, root).unwrap().unwrap();
+        assert_eq!(class_owner.owner_id, "101");
+        assert_eq!(mock.hits("/api/local-hub/projects"), 1);
+        assert_eq!(mock.hits("/api/local-hub/classes"), 1);
+        let again = client.resolve_owner(alpha, root).unwrap().unwrap();
+        assert_eq!(again.owner_id, "p-alpha");
+        assert_eq!(mock.hits("/api/local-hub/projects"), 1);
     }
 
     struct MockHub {
