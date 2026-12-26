@@ -34,11 +34,46 @@ pub fn enabled() -> bool {
 }
 
 /// Named Mosaic group for `path`, or `None` when labels are off, the file is ungrouped, or Mosaic is missing.
+/// With a hub token this does not wait on the network.
 pub fn context_for_path(path: &Path) -> Option<String> {
     if !enabled() {
         return None;
     }
     rf_mosaic::context_for_path(path)
+}
+
+/// Load hub trees for `paths` and wait. Call from a background thread only.
+pub fn prefetch_paths<'a>(paths: impl IntoIterator<Item = &'a Path>) {
+    if !enabled() {
+        return;
+    }
+    for path in paths {
+        let _ = rf_mosaic::context_for_path(path);
+    }
+    rf_mosaic::wait_for_hub();
+}
+
+/// Ask `cx` to redraw when a hub fetch that Home started has finished.
+pub fn refresh_when_hub_ready(cx: &mut gpui::Context<crate::folder_view::FolderView>) {
+    if !enabled() || !rf_mosaic::hub_fetch_pending() {
+        return;
+    }
+    static WATCHING: AtomicBool = AtomicBool::new(false);
+    if WATCHING.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    let seen = rf_mosaic::hub_revision();
+    cx.spawn(async move |this, cx| {
+        loop {
+            cx.background_executor().timer(std::time::Duration::from_millis(50)).await;
+            if rf_mosaic::hub_revision() != seen || !rf_mosaic::hub_fetch_pending() {
+                WATCHING.store(false, Ordering::Relaxed);
+                let _ = this.update(cx, |_, cx| cx.notify());
+                break;
+            }
+        }
+    })
+    .detach();
 }
 
 /// Insert a group label when neighbouring items change Mosaic group. With labels off, every item is returned as it is.

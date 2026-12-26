@@ -13889,7 +13889,9 @@ impl FolderView {
         // Mosaic group labels sit between the recent items and are not in `home_groups`, so a key or `picked(5, i)` still names a file.
         // The feed is already sorted; `insert_breaks` only walks that order when labels are on.
         let recent_draw = if has_recent {
-            home_recent_draw(crate::mosaic::insert_breaks(&recent, |r| r.target.as_path()))
+            let rows = home_recent_draw(crate::mosaic::insert_breaks(&recent, |r| r.target.as_path()));
+            crate::mosaic::refresh_when_hub_ready(cx);
+            rows
         } else {
             Vec::new()
         };

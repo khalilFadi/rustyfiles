@@ -1145,7 +1145,15 @@ fn search(query: &str, engine: WebSearch, with_bookmarks: bool, index_on: bool, 
     }
     if fold(query.trim()).is_empty() {
         // nothing typed: what was opened most lately, unless the setting says to show nothing (`quick_search_recent`)
-        let items = if show_recent { with_mosaic_breaks(recent(), mosaic_labels) } else { Vec::new() };
+        let items = if show_recent {
+            let recent = recent();
+            if mosaic_labels {
+                crate::mosaic::prefetch_paths(recent.iter().map(mosaic_item_path));
+            }
+            with_mosaic_breaks(recent, mosaic_labels)
+        } else {
+            Vec::new()
+        };
         return Found { items, index_building: false, index_off: false };
     }
     let local = search_local(query, engine, with_bookmarks);
