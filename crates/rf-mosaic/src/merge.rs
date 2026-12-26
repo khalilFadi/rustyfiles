@@ -3,7 +3,8 @@
 //!
 //! Overlay listing is for the owner folder itself in this version; a subfolder
 //! still resolves to the same owner so a later caller can decide. This module
-//! does not open SQLite and does not skip `dev.db`.
+//! does not open SQLite. When a hub token is set, [`crate::cache`] looks up
+//! group names in [`HubGroupMap`] and does not open `dev.db`.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
