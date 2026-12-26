@@ -1,0 +1,15 @@
+{
+  "projects": [
+    {
+      "id": "p-alpha",
+      "name": "Alpha",
+      "ownerFolder": "C:\\Users\\me\\Documents\\Mosaic\\Projects\\Alpha",
+      "localFolder": "Projects/Alpha"
+    },
+    {
+      "id": "p-beta",
+      "name": "Beta",
+      "localFolder": "Projects/Beta"
+    }
+  ]
+}
