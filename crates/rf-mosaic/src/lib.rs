@@ -4,7 +4,8 @@
 //! token, group names come from Mosaic's local SQLite (`Project` / `SchoolClass` /
 //! `Task` JSON columns). A non-empty token (`api_token` or `MOSAIC_LOCAL_API_TOKEN`)
 //! skips `dev.db`: [`context_for_path`] reads a path→group map built from cached
-//! hub trees. [`hub`] reads Mosaic's local Hub API (`/api/local-hub`) over HTTP.
+//! hub trees and does not wait on the network. [`hub`] reads Mosaic's local Hub API
+//! (`/api/local-hub`) over HTTP.
 //! [`merge`] matches a folder to a project or class, merges a hub tree with a
 //! disk listing, and builds that map. A missing or unreadable database is an
 //! empty index; callers never see an error from [`context_for_path`].
@@ -50,9 +51,26 @@ pub fn configure(config: MosaicConfig) {
 }
 
 /// Named Mosaic group for `path`, or `None` when the file is ungrouped, outside
-/// the files root, the database is missing, or the hub has no name for it.
+/// the files root, the database is missing, or the hub has no name for it yet.
+/// With a hub token this only reads the in-memory map and may start a background
+/// fetch; it does not wait on the network.
 pub fn context_for_path(path: &Path) -> Option<String> {
     cache::context_for_path(path)
+}
+
+/// Bumped when a hub fetch finishes, so a caller on the interface thread can redraw.
+pub fn hub_revision() -> u64 {
+    cache::hub_revision()
+}
+
+/// True while a hub list or tree request is still running.
+pub fn hub_fetch_pending() -> bool {
+    cache::hub_fetch_pending()
+}
+
+/// Wait until in-flight hub fetches finish. Call from a background thread only.
+pub fn wait_for_hub() {
+    cache::wait_for_hub()
 }
 
 /// Walk `items` in the given order and insert a [`Row::Break`] when the named
@@ -312,6 +330,12 @@ mod tests {
             api_token: "hub-token".into(),
         });
 
+        // The lookup itself must return without waiting on the hub.
+        let started = std::time::Instant::now();
+        let _ = context_for_path(&notes);
+        assert!(started.elapsed() < std::time::Duration::from_millis(200));
+        wait_for_hub();
+
         // SQLite would say "Work". The hub tree is the source of truth.
         assert_eq!(context_for_path(&notes).as_deref(), Some("Reading"));
         assert_eq!(context_for_path(&loose).as_deref(), Some("Loose items"));
@@ -322,9 +346,42 @@ mod tests {
         // A later SQLite write must not change the hub answer, and must not open the file.
         fs::write(&db, b"not a database").unwrap();
         cache::force_reload();
+        let _ = context_for_path(&notes);
+        wait_for_hub();
         assert_eq!(context_for_path(&notes).as_deref(), Some("Reading"));
         assert_eq!(cache::resolved_database_path(), None);
         assert_eq!(mock.hits("/api/local-hub/tree"), 2);
+    }
+
+    #[test]
+    fn hub_lookup_does_not_wait_for_a_slow_hub() {
+        let _guard = lock();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("Mosaic");
+        let alpha = root.join("Projects/Alpha");
+        fs::create_dir_all(&alpha).unwrap();
+        let notes = alpha.join("notes.md");
+        fs::write(&notes, b"n").unwrap();
+
+        let mock = MockHub::start();
+        mock.set_delay(std::time::Duration::from_millis(800));
+        mock.set_route("/api/local-hub/projects", 200, &hub_projects_body(&root));
+        mock.set_route("/api/local-hub/classes", 200, r#"{"classes":[]}"#);
+        mock.set_route("/api/local-hub/tree", 200, &hub_tree_body(&alpha, &notes, &alpha.join("loose.txt"), "Reading"));
+
+        configure(MosaicConfig {
+            files_root: root.clone(),
+            database_path: dir.path().join("no-such.db"),
+            app_url: mock.url().to_string(),
+            api_token: "hub-token".into(),
+        });
+
+        let started = std::time::Instant::now();
+        assert_eq!(context_for_path(&notes), None);
+        assert!(started.elapsed() < std::time::Duration::from_millis(200), "lookup waited on the hub");
+        wait_for_hub();
+        assert_eq!(context_for_path(&notes).as_deref(), Some("Reading"));
+        assert_eq!(cache::resolved_database_path(), None);
     }
 
     #[test]
@@ -338,7 +395,12 @@ mod tests {
             api_token: "hub-token".into(),
         });
         // The fixture would label this "Work" if SQLite were opened.
-        assert_eq!(context_for_path(&root.join("Projects/Alpha/notes.md")), None);
+        let notes = root.join("Projects/Alpha/notes.md");
+        let started = std::time::Instant::now();
+        assert_eq!(context_for_path(&notes), None);
+        assert!(started.elapsed() < std::time::Duration::from_millis(200));
+        wait_for_hub();
+        assert_eq!(context_for_path(&notes), None);
         assert_eq!(cache::resolved_database_path(), None);
     }
 
@@ -371,6 +433,8 @@ mod tests {
             app_url: mock.url().to_string(),
             api_token: "hub-token".into(),
         });
+        let _ = context_for_path(&hw);
+        wait_for_hub();
         assert_eq!(context_for_path(&hw).as_deref(), Some("Homework"));
         assert_eq!(cache::resolved_database_path(), None);
         assert!(mock.last_path().contains("ownerType=class"));
@@ -466,6 +530,7 @@ mod tests {
         routes: std::sync::Arc<Mutex<std::collections::HashMap<String, (u16, String)>>>,
         stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
         thread: Option<std::thread::JoinHandle<()>>,
+        delay: std::sync::Arc<std::sync::atomic::AtomicU64>,
     }
 
     impl MockHub {
@@ -483,16 +548,18 @@ mod tests {
             let last_path = Arc::new(Mutex::new(String::new()));
             let routes = Arc::new(Mutex::new(std::collections::HashMap::new()));
             let stop = Arc::new(AtomicBool::new(false));
+            let delay = Arc::new(std::sync::atomic::AtomicU64::new(0));
             let thread = {
                 let hits = hits.clone();
                 let last_auth = last_auth.clone();
                 let last_path = last_path.clone();
                 let routes = routes.clone();
                 let stop = stop.clone();
+                let delay = delay.clone();
                 std::thread::spawn(move || {
                     while !stop.load(std::sync::atomic::Ordering::Relaxed) {
                         match listener.accept() {
-                            Ok((stream, _)) => handle_hub_client(stream, &hits, &last_auth, &last_path, &routes),
+                            Ok((stream, _)) => handle_hub_client(stream, &hits, &last_auth, &last_path, &routes, &delay),
                             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                                 std::thread::sleep(Duration::from_millis(5));
                             }
@@ -501,7 +568,11 @@ mod tests {
                     }
                 })
             };
-            Self { url, hits, last_auth, last_path, routes, stop, thread: Some(thread) }
+            Self { url, hits, last_auth, last_path, routes, stop, thread: Some(thread), delay }
+        }
+
+        fn set_delay(&self, delay: std::time::Duration) {
+            self.delay.store(delay.as_millis() as u64, std::sync::atomic::Ordering::Relaxed);
         }
 
         fn url(&self) -> &str {
@@ -541,6 +612,7 @@ mod tests {
         last_auth: &Mutex<Option<String>>,
         last_path: &Mutex<String>,
         routes: &Mutex<std::collections::HashMap<String, (u16, String)>>,
+        delay: &std::sync::atomic::AtomicU64,
     ) {
         use std::io::{BufRead, BufReader, Write};
         use std::time::Duration;
@@ -572,6 +644,10 @@ mod tests {
         *last_auth.lock().unwrap() = auth;
         *last_path.lock().unwrap() = path;
         *hits.lock().unwrap().entry(path_only.clone()).or_insert(0) += 1;
+        let wait = delay.load(std::sync::atomic::Ordering::Relaxed);
+        if wait > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(wait));
+        }
         let (status, body) = routes
             .lock()
             .unwrap()

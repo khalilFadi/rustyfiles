@@ -2,11 +2,14 @@
 //!
 //! With no hub token, the SQLite file is reloaded when its mtime (or WAL) changes.
 //! A non-empty token (`MosaicConfig::api_token`, else `MOSAIC_LOCAL_API_TOKEN`) is
-//! the source of truth: this module does not open `dev.db`, and group names come
-//! from hub trees cached in memory.
+//! the source of truth: this module does not open `dev.db`. Group names come from
+//! hub trees cached in memory. [`context_for_path`] only reads that cache and
+//! starts a background fetch when a tree is missing, so Home's draw path does not
+//! wait on the network.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -18,8 +21,8 @@ use crate::merge::HubGroupMap;
 use crate::paths::{files_root, relative_key, resolve_database_path};
 use crate::MosaicConfig;
 
-/// After a hub error, skip the network for this long so Home and HyperSearch
-/// (which look up a group per row) do not each wait on the 5s HTTP timeout.
+/// After a hub error, skip the network for this long so a later draw does not
+/// start another fetch while Mosaic is still down.
 const HUB_RETRY: Duration = Duration::from_secs(60);
 
 struct Cache {
@@ -36,6 +39,9 @@ struct Cache {
     /// Owners whose tree is already in `groups`. A path the tree did not name
     /// must not fetch again on every lookup.
     hub_owners: HashSet<(OwnerType, String)>,
+    /// `Projects/Alpha` prefixes already fetched or in flight for this generation.
+    hub_tried: HashSet<String>,
+    hub_inflight: HashSet<String>,
     hub_backoff_until: Option<Instant>,
     generation: u64,
 }
@@ -54,6 +60,8 @@ impl Default for Cache {
             hub_token: String::new(),
             groups: HubGroupMap::new(),
             hub_owners: HashSet::new(),
+            hub_tried: HashSet::new(),
+            hub_inflight: HashSet::new(),
             hub_backoff_until: None,
             generation: 0,
         }
@@ -61,6 +69,7 @@ impl Default for Cache {
 }
 
 static CACHE: LazyLock<RwLock<Cache>> = LazyLock::new(|| RwLock::new(Cache::default()));
+static HUB_REV: AtomicU64 = AtomicU64::new(0);
 
 pub fn configure(config: MosaicConfig) {
     let mut cache = CACHE.write();
@@ -74,8 +83,11 @@ pub fn configure(config: MosaicConfig) {
     cache.hub_token.clear();
     cache.groups.clear();
     cache.hub_owners.clear();
+    cache.hub_tried.clear();
+    cache.hub_inflight.clear();
     cache.hub_backoff_until = None;
     cache.generation = cache.generation.wrapping_add(1);
+    bump_hub_rev();
 }
 
 pub fn context_for_path(path: &Path) -> Option<String> {
@@ -88,13 +100,37 @@ pub fn context_for_path(path: &Path) -> Option<String> {
     cache.index.context_for_rel(&key)
 }
 
+/// Bumped when a hub tree lands or a fetch finishes, so the interface can redraw.
+pub fn hub_revision() -> u64 {
+    HUB_REV.load(Ordering::Relaxed)
+}
+
+/// True while a hub list or tree request is still running.
+pub fn hub_fetch_pending() -> bool {
+    !CACHE.read().hub_inflight.is_empty()
+}
+
+/// Wait until in-flight hub fetches finish. Call from a background thread only.
+pub fn wait_for_hub() {
+    let start = Instant::now();
+    while hub_fetch_pending() {
+        if start.elapsed() > Duration::from_secs(20) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 #[cfg(test)]
 pub fn force_reload() {
     let mut cache = CACHE.write();
     cache.loaded = false;
     cache.groups.clear();
     cache.hub_owners.clear();
+    cache.hub_tried.clear();
+    cache.hub_inflight.clear();
     cache.hub_backoff_until = None;
+    cache.generation = cache.generation.wrapping_add(1);
     if let Some(hub) = cache.hub.as_ref() {
         hub.invalidate();
     }
@@ -106,12 +142,17 @@ pub fn force_reload() {
         cache.index = MosaicIndex::empty();
         cache.loaded = true;
     }
+    bump_hub_rev();
 }
 
 /// Test hook: `Some` only after the SQLite path has resolved a database file.
 #[cfg(test)]
 pub fn resolved_database_path() -> Option<PathBuf> {
     CACHE.read().db_path.clone()
+}
+
+fn bump_hub_rev() {
+    HUB_REV.fetch_add(1, Ordering::Relaxed);
 }
 
 fn hub_auth_configured() -> bool {
@@ -143,33 +184,7 @@ fn context_from_hub(path: &Path) -> Option<String> {
     if let Some(name) = lookup_hub(&root, path) {
         return Some(name);
     }
-    if hub_backing_off() {
-        return None;
-    }
-
-    let owner = match client.resolve_owner(path, &root) {
-        Ok(owner) => owner,
-        Err(_) => {
-            note_hub_failure(generation);
-            return None;
-        }
-    };
-    let Some(owner) = owner else {
-        return None;
-    };
-    let key = (owner.owner_type, owner.owner_id.clone());
-    if owner_already_loaded(generation, &key) {
-        return lookup_hub(&root, path);
-    }
-
-    let tree = match client.tree(owner.owner_type, &owner.owner_id, false) {
-        Ok(tree) => tree,
-        Err(_) => {
-            note_hub_failure(generation);
-            return None;
-        }
-    };
-    ingest_hub_tree(generation, &root, &key, &tree);
+    schedule_hub_fetch(path, client, root.clone(), generation);
     lookup_hub(&root, path)
 }
 
@@ -188,6 +203,8 @@ fn prepare_hub() -> Option<(Arc<HubClient>, PathBuf, u64)> {
         cache.hub_url = url;
         cache.groups.clear();
         cache.hub_owners.clear();
+        cache.hub_tried.clear();
+        cache.hub_inflight.clear();
         cache.hub_backoff_until = None;
     }
     cache.files_root = root.clone();
@@ -205,32 +222,80 @@ fn lookup_hub(root: &Path, path: &Path) -> Option<String> {
     cache.groups.context_for_path(root, path)
 }
 
-fn hub_backing_off() -> bool {
-    let cache = CACHE.read();
-    cache.hub_backoff_until.is_some_and(|until| Instant::now() < until)
+fn schedule_hub_fetch(path: &Path, client: Arc<HubClient>, root: PathBuf, generation: u64) {
+    let Some(prefix) = owner_prefix(&root, path) else {
+        return;
+    };
+    {
+        let mut cache = CACHE.write();
+        if cache.generation != generation {
+            return;
+        }
+        if let Some(until) = cache.hub_backoff_until {
+            if Instant::now() < until {
+                return;
+            }
+            cache.hub_backoff_until = None;
+            cache.hub_tried.clear();
+        }
+        if cache.hub_tried.contains(&prefix) || cache.hub_inflight.contains(&prefix) {
+            return;
+        }
+        cache.hub_inflight.insert(prefix.clone());
+    }
+    let path = path.to_path_buf();
+    std::thread::spawn(move || fetch_hub_tree(path, prefix, client, root, generation));
 }
 
-fn owner_already_loaded(generation: u64, key: &(OwnerType, String)) -> bool {
-    let cache = CACHE.read();
-    cache.generation == generation && cache.hub_owners.contains(key)
-}
-
-fn ingest_hub_tree(generation: u64, root: &Path, key: &(OwnerType, String), tree: &crate::hub::HubTree) {
+fn fetch_hub_tree(path: PathBuf, prefix: String, client: Arc<HubClient>, root: PathBuf, generation: u64) {
+    let outcome = load_owner_tree(&client, &root, &path);
     let mut cache = CACHE.write();
     if cache.generation != generation {
+        // A newer configure owns `hub_inflight`. Do not drop its prefix.
+        bump_hub_rev();
         return;
     }
-    cache.groups.ingest_tree(root, tree);
-    cache.hub_owners.insert(key.clone());
-    cache.hub_backoff_until = None;
+    cache.hub_inflight.remove(&prefix);
+    match outcome {
+        Ok(Some((key, tree))) => {
+            cache.groups.ingest_tree(&root, &tree);
+            cache.hub_owners.insert(key);
+            cache.hub_tried.insert(prefix);
+            cache.hub_backoff_until = None;
+        }
+        Ok(None) => {
+            cache.hub_tried.insert(prefix);
+        }
+        Err(()) => {
+            cache.hub_backoff_until = Some(Instant::now() + HUB_RETRY);
+        }
+    }
+    bump_hub_rev();
 }
 
-fn note_hub_failure(generation: u64) {
-    let mut cache = CACHE.write();
-    if cache.generation != generation {
-        return;
+fn load_owner_tree(
+    client: &HubClient,
+    root: &Path,
+    path: &Path,
+) -> Result<Option<((OwnerType, String), crate::hub::HubTree)>, ()> {
+    let owner = client.resolve_owner(path, root).map_err(|_| ())?;
+    let Some(owner) = owner else {
+        return Ok(None);
+    };
+    let tree = client.tree(owner.owner_type, &owner.owner_id, false).map_err(|_| ())?;
+    Ok(Some(((owner.owner_type, owner.owner_id), tree)))
+}
+
+/// `projects/alpha` for a path under the files root. No hub call.
+fn owner_prefix(root: &Path, path: &Path) -> Option<String> {
+    let rel = relative_key(root, path)?;
+    let mut parts = rel.split('/');
+    let first = parts.next()?.to_ascii_lowercase();
+    if first != "projects" && first != "classes" {
+        return None;
     }
-    cache.hub_backoff_until = Some(Instant::now() + HUB_RETRY);
+    let second = parts.next().filter(|s| !s.is_empty())?;
+    Some(format!("{first}/{}", second.to_ascii_lowercase()))
 }
 
 fn refresh_if_needed() {
