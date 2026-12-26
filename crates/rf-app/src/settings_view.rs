@@ -2802,6 +2802,47 @@ fn quick_search_cards(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement
         ),
         card(
             p,
+            L::Folder,
+            t!("Mosaic gruplarını son kullanılanlarda göster"),
+            Some(t!("Açıkken HyperSearch ve Ana Sayfa, Documents/Mosaic altındaki dosyalar için Mosaic grup adını gösterir. Mosaic yoksa veya veritabanı bulunamazsa listeler aynı kalır.")),
+            sw("qs-mosaic", p, s.mosaic_context_enabled, |s, v| s.mosaic_context_enabled = v),
+        ),
+        card(
+            p,
+            L::Folder,
+            t!("Mosaic dosya klasörü"),
+            Some(if s.mosaic_files_root.is_empty() {
+                t!("Boş bırakılırsa MOSAIC_FILES_ROOT veya Documents/Mosaic kullanılır.")
+            } else {
+                &s.mosaic_files_root
+            }),
+            h_flex()
+                .gap_2()
+                .child(button("mosaic-files-root", p, t!("Gözat"), |_, cx| pick_mosaic_path(cx, true)))
+                .when(!s.mosaic_files_root.is_empty(), |row| {
+                    row.child(button("mosaic-files-root-reset", p, t!("Sıfırla"), |_, cx| settings::update(cx, |s| s.mosaic_files_root.clear())))
+                })
+                .into_any_element(),
+        ),
+        card(
+            p,
+            L::Folder,
+            t!("Mosaic veritabanı"),
+            Some(if s.mosaic_database_path.is_empty() {
+                t!("Boş bırakılırsa MOSAIC_DATABASE_PATH, MOSAIC_INSTALL veya seçilen klasördeki prisma/dev.db denenir.")
+            } else {
+                &s.mosaic_database_path
+            }),
+            h_flex()
+                .gap_2()
+                .child(button("mosaic-database", p, t!("Gözat"), |_, cx| pick_mosaic_path(cx, false)))
+                .when(!s.mosaic_database_path.is_empty(), |row| {
+                    row.child(button("mosaic-database-reset", p, t!("Sıfırla"), |_, cx| settings::update(cx, |s| s.mosaic_database_path.clear())))
+                })
+                .into_any_element(),
+        ),
+        card(
+            p,
             L::Sparkles,
             t!("Çubuk görünümü"),
             Some(t!("HyperSearch, ekranın üst kısmında açılan, yuvarlak köşeli dar bir çubuk olur")),
@@ -2819,6 +2860,33 @@ fn quick_search_cards(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement
         cards.push(card(p, L::Move, t!("Çubuğun yeri"), Some(t!("Çubuğu simgesinden sürükleyin; simgeye çift tıklamak onu kendi yerine döndürür")), bar_place));
     }
     cards
+}
+
+/// Folder for `mosaic_files_root`, or Mosaic's database file for `mosaic_database_path`. The dialog runs off the UI thread.
+fn pick_mosaic_path(cx: &mut App, folder: bool) {
+    let (tx, rx) = futures::channel::oneshot::channel::<Option<std::path::PathBuf>>();
+    let title = if folder { t!("Mosaic dosya klasörü") } else { t!("Mosaic veritabanı") }.to_string();
+    let db_label = t!("Mosaic veritabanı dosyaları").to_string();
+    rf_win::sta::run(move |owner| {
+        use rf_win::dialogs::{Pick, pick};
+        let r = if folder {
+            pick(owner, &title, Pick::Folder)
+        } else {
+            pick(owner, &title, Pick::File { filters: &[(db_label.as_str(), "*.db;*.sqlite;*.sqlite3")] })
+        };
+        let _ = tx.send(r);
+    });
+    cx.spawn(async move |cx| {
+        let Ok(Some(path)) = rx.await else { return };
+        let _ = cx.update(|cx| {
+            if folder {
+                settings::update(cx, |s| s.mosaic_files_root = path.display().to_string());
+            } else {
+                settings::update(cx, |s| s.mosaic_database_path = path.display().to_string());
+            }
+        });
+    })
+    .detach();
 }
 
 /// The shell switch off: Explorer is the shell again from the next sign-in.

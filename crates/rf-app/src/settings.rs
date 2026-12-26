@@ -55,6 +55,7 @@ impl SettingsExt for Settings {
             rf_core::thumbcache::disk_limit_mb(self.thumb_disk_mb) as u64,
         );
         crate::quick_search::sync(self);
+        crate::mosaic::apply_from_settings(self);
         crate::usb_hotkey::sync(self);
         // (the system's own short date and time for the "System" style and older dates, issue 59; set once)
         rf_core::format::set_system_format(rf_win::datefmt::short_date_time);

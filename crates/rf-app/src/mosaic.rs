@@ -1,0 +1,95 @@
+//! Settings and environment for Mosaic group labels. The index itself lives in `rf-mosaic`.
+//!
+//! Empty path settings are passed through: the crate then reads `MOSAIC_FILES_ROOT`,
+//! `MOSAIC_DATABASE_PATH` and `MOSAIC_INSTALL`, and falls back to Documents/Mosaic.
+//! A missing database is an empty index.
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use crate::settings::Settings;
+
+static ENABLED: AtomicBool = AtomicBool::new(false);
+
+/// Remember whether labels are on, and hand the two path settings to the crate.
+pub fn apply_from_settings(s: &Settings) {
+    ENABLED.store(s.mosaic_context_enabled, Ordering::Relaxed);
+    rf_mosaic::configure(config_from_settings(s));
+}
+
+/// Paths from Settings. Empty strings stay empty so the crate can apply the environment.
+pub fn config_from_settings(s: &Settings) -> rf_mosaic::MosaicConfig {
+    rf_mosaic::MosaicConfig {
+        files_root: PathBuf::from(s.mosaic_files_root.trim()),
+        database_path: PathBuf::from(s.mosaic_database_path.trim()),
+    }
+}
+
+pub fn enabled() -> bool {
+    ENABLED.load(Ordering::Relaxed)
+}
+
+/// Named Mosaic group for `path`, or `None` when labels are off, the file is ungrouped, or Mosaic is missing.
+pub fn context_for_path(path: &Path) -> Option<String> {
+    if !enabled() {
+        return None;
+    }
+    rf_mosaic::context_for_path(path)
+}
+
+/// Insert a group label when neighbouring items change Mosaic group. With labels off, every item is returned as it is.
+pub fn insert_breaks<T, P>(items: &[T], path: P) -> Vec<rf_mosaic::Row<T>>
+where
+    T: Clone,
+    P: Fn(&T) -> &Path,
+{
+    if !enabled() {
+        return items.iter().cloned().map(rf_mosaic::Row::Item).collect();
+    }
+    rf_mosaic::insert_breaks(items, path, context_for_path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::settings::Settings;
+    use std::sync::Mutex;
+
+    static LOCK: Mutex<()> = Mutex::new(());
+
+    fn lock() -> std::sync::MutexGuard<'static, ()> {
+        LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    #[test]
+    fn labels_stay_off_until_the_setting_is_on() {
+        let _guard = lock();
+        apply_from_settings(&Settings::default());
+        assert!(!enabled());
+        assert_eq!(context_for_path(Path::new("/tmp/mosaic-off.txt")), None);
+        let items = [PathBuf::from("/a"), PathBuf::from("/b")];
+        let rows = insert_breaks(&items, |p| p.as_path());
+        assert_eq!(rows, vec![rf_mosaic::Row::Item(PathBuf::from("/a")), rf_mosaic::Row::Item(PathBuf::from("/b"))]);
+
+        let mut on = Settings::default();
+        on.mosaic_context_enabled = true;
+        on.mosaic_files_root = "  /no/such/mosaic-root  ".into();
+        on.mosaic_database_path = "  /no/such/mosaic.db  ".into();
+        apply_from_settings(&on);
+        assert!(enabled());
+        let cfg = config_from_settings(&on);
+        assert_eq!(cfg.files_root, PathBuf::from("/no/such/mosaic-root"));
+        assert_eq!(cfg.database_path, PathBuf::from("/no/such/mosaic.db"));
+        // Missing database: empty index, no error, no label.
+        assert_eq!(context_for_path(Path::new("/no/such/mosaic-root/file.txt")), None);
+        apply_from_settings(&Settings::default());
+    }
+
+    #[test]
+    fn empty_path_settings_are_left_for_the_crate_to_fill() {
+        let s = Settings::default();
+        let cfg = config_from_settings(&s);
+        assert!(cfg.files_root.as_os_str().is_empty());
+        assert!(cfg.database_path.as_os_str().is_empty());
+    }
+}
