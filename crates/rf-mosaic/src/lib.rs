@@ -27,10 +27,13 @@ pub use paths::{files_root, relative_key};
 /// environment (`MOSAIC_FILES_ROOT`, `MOSAIC_DATABASE_PATH`, `MOSAIC_INSTALL`,
 /// `MOSAIC_APP_URL`, `MOSAIC_LOCAL_API_TOKEN`) and then to Mosaic's defaults.
 /// A non-empty token is hub auth: the index does not open SQLite.
+/// The hub listing stays off until `hub_enabled` is set.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MosaicConfig {
     pub files_root: PathBuf,
     pub database_path: PathBuf,
+    /// Folder listing of Context groups. Off by default.
+    pub hub_enabled: bool,
     /// Mosaic app URL. Empty uses `MOSAIC_APP_URL`, then `http://localhost:3000`.
     pub app_url: String,
     /// Bearer token for the local hub. Empty uses `MOSAIC_LOCAL_API_TOKEN`.
@@ -328,6 +331,7 @@ mod tests {
             database_path: db.clone(),
             app_url: mock.url().to_string(),
             api_token: "hub-token".into(),
+            ..Default::default()
         });
 
         // The lookup itself must return without waiting on the hub.
@@ -374,6 +378,7 @@ mod tests {
             database_path: dir.path().join("no-such.db"),
             app_url: mock.url().to_string(),
             api_token: "hub-token".into(),
+            ..Default::default()
         });
 
         let started = std::time::Instant::now();
@@ -393,6 +398,7 @@ mod tests {
             database_path: db,
             app_url: "http://127.0.0.1:1".into(),
             api_token: "hub-token".into(),
+            ..Default::default()
         });
         // The fixture would label this "Work" if SQLite were opened.
         let notes = root.join("Projects/Alpha/notes.md");
@@ -432,6 +438,7 @@ mod tests {
             database_path: dir.path().join("no-such.db"),
             app_url: mock.url().to_string(),
             api_token: "hub-token".into(),
+            ..Default::default()
         });
         let _ = context_for_path(&hw);
         wait_for_hub();
