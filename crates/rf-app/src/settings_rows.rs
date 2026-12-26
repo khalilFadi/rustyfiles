@@ -104,7 +104,7 @@ fn rows_of(all: &[Folded], q: &str, lift: &dyn Fn(&Target) -> i32) -> Vec<Item> 
             Where::ControlPanel => t!("Denetim Masası").to_string(),
             Where::Settings => t!("Ayarlar").to_string(),
         };
-        out.push(Item { score: s + lift(&target), title: f.entry.name.clone(), detail, section: Section::Settings, target });
+        out.push(Item { score: s + lift(&target), title: f.entry.name.clone(), detail, section: Section::Settings, target, mosaic_break: None });
         if out.len() == MAX_SETTINGS {
             break;
         }

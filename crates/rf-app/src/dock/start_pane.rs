@@ -544,7 +544,7 @@ mod tests {
     use std::path::PathBuf;
 
     fn item(target: Target) -> Entry {
-        Entry::Item(Item { target, title: "x".into(), detail: String::new(), section: Section::Apps, score: 0 })
+        Entry::Item(Item { target, title: "x".into(), detail: String::new(), section: Section::Apps, score: 0, mosaic_break: None })
     }
 
     #[test]
