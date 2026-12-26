@@ -1,12 +1,14 @@
 //! Read-only Mosaic context for rustyfiles.
 //!
-//! The only integration contract: files live under `MOSAIC_FILES_ROOT` (default
-//! `Documents/Mosaic`), and group names come from Mosaic's local SQLite
-//! (`Project` / `SchoolClass` / `Task` JSON columns). No HTTP and no Turso.
-//! A missing or unreadable database is an empty index; callers never see an error.
+//! Files live under `MOSAIC_FILES_ROOT` (default `Documents/Mosaic`). Group names
+//! come from Mosaic's local SQLite (`Project` / `SchoolClass` / `Task` JSON
+//! columns) until a hub token is wired in. [`hub`] reads Mosaic's local Hub API
+//! (`/api/local-hub`) over HTTP. A missing or unreadable database is an empty
+//! index; callers never see an error from [`context_for_path`].
 
 mod cache;
 mod group;
+pub mod hub;
 mod index;
 mod paths;
 mod types;

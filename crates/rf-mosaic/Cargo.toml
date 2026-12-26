@@ -13,6 +13,9 @@ parking_lot.workspace = true
 rusqlite.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+# (3.5 only, as in rf-app: ureq 3.6 brings aws-lc-rs, which the ARM64 build cannot assume)
+# socks-proxy / win-system-proxy / platform-verifier: same HTTP posture as the add-on list.
+ureq = { version = "~3.5", features = ["socks-proxy", "win-system-proxy", "platform-verifier"] }
 
 [dev-dependencies]
 tempfile = "3"
