@@ -3,13 +3,16 @@
 //! Files live under `MOSAIC_FILES_ROOT` (default `Documents/Mosaic`). Group names
 //! come from Mosaic's local SQLite (`Project` / `SchoolClass` / `Task` JSON
 //! columns) until a hub token is wired in. [`hub`] reads Mosaic's local Hub API
-//! (`/api/local-hub`) over HTTP. A missing or unreadable database is an empty
-//! index; callers never see an error from [`context_for_path`].
+//! (`/api/local-hub`) over HTTP. [`merge`] matches a folder to a project or
+//! class, merges a hub tree with a disk listing, and builds a path→group map.
+//! A missing or unreadable database is an empty index; callers never see an
+//! error from [`context_for_path`].
 
 mod cache;
 mod group;
 pub mod hub;
 mod index;
+pub mod merge;
 mod paths;
 mod types;
 
