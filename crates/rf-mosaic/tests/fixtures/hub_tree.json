@@ -1,0 +1,48 @@
+{
+  "ownerType": "project",
+  "ownerId": "p-alpha",
+  "ownerFolder": "C:\\Users\\me\\Documents\\Mosaic\\Projects\\Alpha",
+  "generatedAt": "2026-12-26T10:00:00.000Z",
+  "groups": [
+    {
+      "id": "g-work",
+      "name": "Work",
+      "items": [
+        {
+          "id": "f-notes",
+          "name": "notes.md",
+          "kind": "file",
+          "source": "local",
+          "absolutePath": "C:\\Users\\me\\Documents\\Mosaic\\Projects\\Alpha\\notes.md",
+          "isDriveShortcut": false,
+          "modified": "2026-12-20T08:00:00.000Z",
+          "mimeType": "text/markdown"
+        },
+        {
+          "id": "drv-sheet",
+          "name": "Budget",
+          "kind": "file",
+          "source": "drive",
+          "absolutePath": null,
+          "openUrl": "https://docs.google.com/spreadsheets/d/sheet-1",
+          "isDriveShortcut": true,
+          "modifiedTime": "2026-12-21T09:00:00.000Z",
+          "mimeType": "application/vnd.google-apps.spreadsheet"
+        }
+      ]
+    }
+  ],
+  "loose": {
+    "name": "Loose items",
+    "items": [
+      {
+        "id": "f-loose",
+        "name": "loose.txt",
+        "kind": "file",
+        "source": "local",
+        "absolutePath": "C:\\Users\\me\\Documents\\Mosaic\\Projects\\Alpha\\loose.txt",
+        "isDriveShortcut": false
+      }
+    ]
+  }
+}

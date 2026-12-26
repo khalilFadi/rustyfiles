@@ -1,0 +1,26 @@
+{
+  "ownerType": "project",
+  "ownerId": "p-alpha",
+  "ownerFolder": "C:\\Users\\me\\Documents\\Mosaic\\Projects\\Alpha",
+  "generatedAt": "2026-12-26T11:00:00.000Z",
+  "groups": [
+    {
+      "id": "g-work",
+      "name": "Work",
+      "items": [
+        {
+          "id": "f-notes",
+          "name": "notes-v2.md",
+          "kind": "file",
+          "source": "local",
+          "absolutePath": "C:\\Users\\me\\Documents\\Mosaic\\Projects\\Alpha\\notes-v2.md",
+          "isDriveShortcut": false
+        }
+      ]
+    }
+  ],
+  "loose": {
+    "name": "Loose items",
+    "items": []
+  }
+}
