@@ -2619,6 +2619,50 @@ fn quick_search_cards(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement
         ),
         card(
             p,
+            L::Folder,
+            t!("Mosaic Context gruplarını klasörde göster"),
+            Some(t!("Açıkken proje ve sınıf klasörleri Mosaic'in Context gruplarını ve Drive kısayollarını gösterir. Kapalıyken klasörler eskisi gibi listelenir.")),
+            sw("qs-mosaic-hub", p, s.mosaic_hub_enabled, |s, v| s.mosaic_hub_enabled = v),
+        ),
+        card(
+            p,
+            L::Folder,
+            t!("Mosaic uygulama adresi"),
+            Some(if s.mosaic_app_url.is_empty() {
+                t!("Boş bırakılırsa MOSAIC_APP_URL veya http://localhost:3000 kullanılır.")
+            } else {
+                &s.mosaic_app_url
+            }),
+            h_flex()
+                .gap_2()
+                .child(button("mosaic-app-url", p, t!("Düzenle…"), {
+                    let shown = s.mosaic_app_url.clone();
+                    move |window, cx| edit_mosaic_app_url(shown.clone(), window, cx)
+                }))
+                .when(!s.mosaic_app_url.is_empty(), |row| {
+                    row.child(button("mosaic-app-url-reset", p, t!("Sıfırla"), |_, cx| settings::update(cx, |s| s.mosaic_app_url.clear())))
+                })
+                .into_any_element(),
+        ),
+        card(
+            p,
+            L::Folder,
+            t!("Mosaic yerel API belirteci"),
+            Some(if s.mosaic_local_api_token.is_empty() {
+                t!("Boş bırakılırsa MOSAIC_LOCAL_API_TOKEN kullanılır. Belirteç, yerel hub'ın 401 yanıtında ayarlarda kontrol edilir.")
+            } else {
+                t!("Kayıtlı")
+            }),
+            h_flex()
+                .gap_2()
+                .child(button("mosaic-api-token", p, t!("Düzenle…"), |window, cx| edit_mosaic_api_token(window, cx)))
+                .when(!s.mosaic_local_api_token.is_empty(), |row| {
+                    row.child(button("mosaic-api-token-reset", p, t!("Sıfırla"), |_, cx| settings::update(cx, |s| s.mosaic_local_api_token.clear())))
+                })
+                .into_any_element(),
+        ),
+        card(
+            p,
             L::Sparkles,
             t!("Çubuk görünümü"),
             Some(t!("HyperSearch, ekranın üst kısmında açılan, yuvarlak köşeli dar bir çubuk olur")),
@@ -2663,6 +2707,46 @@ fn pick_mosaic_path(cx: &mut App, folder: bool) {
         });
     })
     .detach();
+}
+
+/// Type Mosaic's local hub address. Empty keeps the environment and then localhost.
+fn edit_mosaic_app_url(shown: String, window: &mut Window, cx: &mut App) {
+    crate::prompt::show(
+        t!("Mosaic uygulama adresi"),
+        Some(t!("Boş bırakılırsa MOSAIC_APP_URL veya http://localhost:3000 kullanılır.").to_string()),
+        Some((shown, t!("Mosaic uygulama adresini yazın").to_string())),
+        vec![
+            crate::prompt::Button::new(t!("Kaydet"), crate::prompt::Kind::Primary, |text, _, cx| {
+                let url = text.unwrap_or_default().trim().to_string();
+                settings::update(cx, move |s| s.mosaic_app_url = url);
+                Ok(())
+            }),
+            crate::prompt::Button::cancel(),
+        ],
+        window,
+        cx,
+    );
+}
+
+/// Type the local hub token. The box is masked; an empty save leaves the saved token as it is.
+fn edit_mosaic_api_token(window: &mut Window, cx: &mut App) {
+    crate::prompt::show_secret(
+        t!("Mosaic yerel API belirteci"),
+        Some(t!("Boş bırakılırsa MOSAIC_LOCAL_API_TOKEN kullanılır. Belirteç, yerel hub'ın 401 yanıtında ayarlarda kontrol edilir.").to_string()),
+        t!("Mosaic yerel API belirtecini yazın").to_string(),
+        vec![
+            crate::prompt::Button::new(t!("Kaydet"), crate::prompt::Kind::Primary, |text, _, cx| {
+                let token = text.unwrap_or_default().trim().to_string();
+                if !token.is_empty() {
+                    settings::update(cx, move |s| s.mosaic_local_api_token = token);
+                }
+                Ok(())
+            }),
+            crate::prompt::Button::cancel(),
+        ],
+        window,
+        cx,
+    );
 }
 
 /// The shell switch off: Explorer is the shell again from the next sign-in.

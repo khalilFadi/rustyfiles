@@ -2274,6 +2274,13 @@ pub struct Settings {
     pub mosaic_files_root: String,
     /// Mosaic's SQLite file, or the folder that holds `prisma/dev.db`. Empty uses `MOSAIC_DATABASE_PATH`, then `MOSAIC_INSTALL`.
     pub mosaic_database_path: String,
+    /// Show Mosaic Context groups and Drive shortcuts in a project or class folder. Off by default: folders stay a plain listing
+    /// until someone who uses Mosaic turns this on.
+    pub mosaic_hub_enabled: bool,
+    /// Mosaic's app address for the local hub. Empty uses `MOSAIC_APP_URL`, then `http://localhost:3000`.
+    pub mosaic_app_url: String,
+    /// Bearer token for Mosaic's local hub. Empty uses `MOSAIC_LOCAL_API_TOKEN`.
+    pub mosaic_local_api_token: String,
     /// How far (right, down, logical px) the user has moved that bar from its own place; `None`: not moved.
     pub quick_search_bar_moved: Option<[f32; 2]>,
     /// The command palette (Ctrl+Shift+P) lists past folders among the commands once something is typed (`folder_history`). Off:
@@ -3279,6 +3286,9 @@ impl Default for Settings {
             mosaic_context_enabled: false,
             mosaic_files_root: String::new(),
             mosaic_database_path: String::new(),
+            mosaic_hub_enabled: false,
+            mosaic_app_url: String::new(),
+            mosaic_local_api_token: String::new(),
             quick_search_bar_moved: None,
             palette_folder_history: true,
             tab_focus_cycle: false,
@@ -4396,28 +4406,41 @@ mod theme_empty_folder_icon_tests {
 mod mosaic_settings_tests {
     use super::Settings;
 
-    /// Mosaic group labels stay off, and the two paths stay empty, unless the user asks for them. An older settings file has none
-    /// of the keys and keeps the lists as they were.
+    /// Mosaic group labels and the hub listing stay off, and the paths, address and token stay empty, unless the user asks for
+    /// them. An older settings file has none of the keys and keeps the lists as they were.
     #[test]
     fn mosaic_context_is_off_and_the_paths_are_empty_unless_set() {
         let d = Settings::default();
         assert!(!d.mosaic_context_enabled);
         assert!(d.mosaic_files_root.is_empty());
         assert!(d.mosaic_database_path.is_empty());
+        assert!(!d.mosaic_hub_enabled);
+        assert!(d.mosaic_app_url.is_empty());
+        assert!(d.mosaic_local_api_token.is_empty());
         let old = Settings::parse_lenient("theme = \"dark\"\n").unwrap();
         assert!(!old.mosaic_context_enabled);
         assert!(old.mosaic_files_root.is_empty());
         assert!(old.mosaic_database_path.is_empty());
+        assert!(!old.mosaic_hub_enabled);
+        assert!(old.mosaic_app_url.is_empty());
+        assert!(old.mosaic_local_api_token.is_empty());
         assert!(!Settings::parse_lenient("mosaic_context_enabled = \"yes\"\n").unwrap().mosaic_context_enabled, "a wrong value falls back to off");
+        assert!(!Settings::parse_lenient("mosaic_hub_enabled = \"yes\"\n").unwrap().mosaic_hub_enabled, "a wrong value falls back to off");
         let s = Settings {
             mosaic_context_enabled: true,
             mosaic_files_root: r"D:\Mosaic".into(),
             mosaic_database_path: r"D:\MosaicApp\prisma\dev.db".into(),
+            mosaic_hub_enabled: true,
+            mosaic_app_url: "http://localhost:3000".into(),
+            mosaic_local_api_token: "hub-token".into(),
             ..Default::default()
         };
         let back = Settings::parse_lenient(&toml::to_string_pretty(&s).unwrap()).unwrap();
         assert!(back.mosaic_context_enabled);
         assert_eq!(back.mosaic_files_root, r"D:\Mosaic");
         assert_eq!(back.mosaic_database_path, r"D:\MosaicApp\prisma\dev.db");
+        assert!(back.mosaic_hub_enabled);
+        assert_eq!(back.mosaic_app_url, "http://localhost:3000");
+        assert_eq!(back.mosaic_local_api_token, "hub-token");
     }
 }
