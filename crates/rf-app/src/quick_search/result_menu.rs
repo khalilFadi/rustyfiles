@@ -92,6 +92,9 @@ impl QuickSearch {
             return;
         }
         let Some(item) = self.items.get(ix).cloned() else { return };
+        if item.mosaic_break.is_some() {
+            return;
+        }
         if ev.button == MouseButton::Right {
             self.selected = ix;
         }
@@ -103,6 +106,9 @@ impl QuickSearch {
             return;
         }
         let Some(item) = self.items.get(ix) else { return };
+        if item.mosaic_break.is_some() {
+            return;
+        }
         self.selected = ix;
         // The list's children include section headings. Its painted bounds
         // include the scroll offset, even when the keyboard moved the row.

@@ -1060,7 +1060,7 @@ impl StartView {
         if !self.live() {
             return;
         }
-        quick_search::remember(&Item { target: Target::App { id: app.id.clone(), name: app.name.clone() }, title: app.name.clone(), detail: String::new(), section: Section::Apps, score: 0 });
+        quick_search::remember(&Item { target: Target::App { id: app.id.clone(), name: app.name.clone() }, title: app.name.clone(), detail: String::new(), section: Section::Apps, score: 0, mosaic_break: None });
         self.run_then_close(crate::shellless::start_failure_text, move || startapps::launch(&app), cx);
     }
 
