@@ -30,6 +30,7 @@ rf-ui.workspace = true
 rf-dialog = { path = "../rf-dialog" }
 rf-archive.workspace = true
 rf-convert.workspace = true
+rf-mosaic.workspace = true
 rf-nearby.workspace = true
 rf-player.workspace = true
 rustdecoder.workspace = true
