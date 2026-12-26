@@ -22,6 +22,10 @@ pub fn config_from_settings(s: &Settings) -> rf_mosaic::MosaicConfig {
     rf_mosaic::MosaicConfig {
         files_root: PathBuf::from(s.mosaic_files_root.trim()),
         database_path: PathBuf::from(s.mosaic_database_path.trim()),
+        // Hub URL and token are not settings yet. Empty lets the crate read
+        // MOSAIC_APP_URL and MOSAIC_LOCAL_API_TOKEN.
+        app_url: String::new(),
+        api_token: String::new(),
     }
 }
 
