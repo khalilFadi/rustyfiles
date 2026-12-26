@@ -112,6 +112,7 @@ pub fn item_of(h: &crate::search_pipe::Hit) -> Item {
         detail: h.path.parent().map(|d| d.display().to_string()).unwrap_or_default(),
         section: Section::Files,
         score: h.score,
+        mosaic_break: None,
     }
 }
 
@@ -142,7 +143,7 @@ mod tests {
     use super::*;
 
     fn item(section: Section, target: Target, title: &str) -> Item {
-        Item { target, title: title.into(), detail: String::new(), section, score: 0 }
+        Item { target, title: title.into(), detail: String::new(), section, score: 0, mosaic_break: None }
     }
 
     fn app(name: &str) -> Item {

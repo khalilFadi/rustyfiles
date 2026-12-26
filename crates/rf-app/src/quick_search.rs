@@ -581,6 +581,9 @@ fn boost(u: &Use) -> i32 {
 /// The item was opened after `query` was typed: its use is counted ([`remember`]) and the choice is kept for those letters
 /// ([`remember_pick`]).
 pub(crate) fn remember_for(query: &str, item: &Item) {
+    if item.mosaic_break.is_some() {
+        return;
+    }
     // A directly entered address can contain private query parameters. Bookmarks still count as before.
     if item.section == Section::Web && matches!(item.target, Target::Url { .. }) {
         return;
@@ -590,6 +593,9 @@ pub(crate) fn remember_for(query: &str, item: &Item) {
 }
 
 pub(crate) fn remember(item: &Item) {
+    if item.mosaic_break.is_some() {
+        return;
+    }
     // a typed web search or calculation is not something to offer again (and stays off the disk)
     if matches!(item.target, Target::Web { .. } | Target::Calc { .. }) {
         return;
@@ -960,6 +966,8 @@ pub struct Item {
     pub detail: String,
     pub section: Section,
     pub score: i32,
+    /// A Mosaic group name drawn as a muted line. Not a result: it is not opened, remembered, or taken off the list.
+    pub mosaic_break: Option<String>,
 }
 
 /// Everything found for one query, in the order shown.
@@ -1083,6 +1091,7 @@ fn path_item(path: PathBuf, dir: bool) -> Item {
         target: Target::Path { path, dir },
         section: Section::Files,
         score: 0,
+        mosaic_break: None,
     }
 }
 
@@ -1121,9 +1130,9 @@ fn near_paths(query: &str) -> Vec<Item> {
 }
 
 /// Searches every source for `query` (blocks: run off the UI thread).
-fn search(query: &str, engine: WebSearch, with_bookmarks: bool, index_on: bool, show_recent: bool) -> Found {
+fn search(query: &str, engine: WebSearch, with_bookmarks: bool, index_on: bool, show_recent: bool, mosaic_labels: bool) -> Found {
     if let Some(url) = direct_web_url(query) {
-        let item = Item { title: url.clone(), detail: t!("Tarayıcıda aç").to_string(), target: Target::Url { url }, section: Section::Web, score: 0 };
+        let item = Item { title: url.clone(), detail: t!("Tarayıcıda aç").to_string(), target: Target::Url { url }, section: Section::Web, score: 0, mosaic_break: None };
         return Found { items: vec![item], index_building: false, index_off: false };
     }
     if let Some(item) = direct_file_path(query) {
@@ -1136,7 +1145,8 @@ fn search(query: &str, engine: WebSearch, with_bookmarks: bool, index_on: bool, 
     }
     if fold(query.trim()).is_empty() {
         // nothing typed: what was opened most lately, unless the setting says to show nothing (`quick_search_recent`)
-        return Found { items: if show_recent { recent() } else { Vec::new() }, index_building: false, index_off: false };
+        let items = if show_recent { with_mosaic_breaks(recent(), mosaic_labels) } else { Vec::new() };
+        return Found { items, index_building: false, index_off: false };
     }
     let local = search_local(query, engine, with_bookmarks);
     let mut files = search_files(query, index_on);
@@ -1154,7 +1164,7 @@ fn search(query: &str, engine: WebSearch, with_bookmarks: bool, index_on: bool, 
 
 /// The row of a typed calculation's answer.
 pub(crate) fn calc_item(result: String) -> Item {
-    Item { title: result.clone(), detail: t!("Panoya kopyala").to_string(), target: Target::Calc { result }, section: Section::Calc, score: 0 }
+    Item { title: result.clone(), detail: t!("Panoya kopyala").to_string(), target: Target::Calc { result }, section: Section::Calc, score: 0, mosaic_break: None }
 }
 
 /// Whether the app `id` is among the installed apps. An empty list (not read yet, or the read failed) keeps everything: nothing is
@@ -1177,7 +1187,7 @@ pub(crate) fn recent() -> Vec<Item> {
             _ => true,
         })
         .take(8)
-        .map(|u| Item { target: u.target.clone(), title: u.title.clone(), detail: u.detail.clone(), section: Section::Recent, score: 0 })
+        .map(|u| Item { target: u.target.clone(), title: u.title.clone(), detail: u.detail.clone(), section: Section::Recent, score: 0, mosaic_break: None })
         .collect()
 }
 
@@ -1191,6 +1201,80 @@ fn list_within(limit: Duration, read: impl FnOnce() -> Vec<Item> + Send + 'stati
     rx.recv_timeout(limit).ok()
 }
 
+/// The path Mosaic can name a group for. Apps, addresses and the Recycle Bin have none.
+fn mosaic_item_path(item: &Item) -> &Path {
+    match &item.target {
+        Target::Path { path, .. } => path.as_path(),
+        _ => Path::new(""),
+    }
+}
+
+/// Turns [`rf_mosaic::Row`]s into the list HyperSearch draws: a label becomes a break row, an item stays as it was.
+fn items_from_mosaic_rows(rows: Vec<rf_mosaic::Row<Item>>) -> Vec<Item> {
+    rows.into_iter()
+        .map(|row| match row {
+            rf_mosaic::Row::Item(item) => item,
+            rf_mosaic::Row::Break(name) => Item {
+                // remember() already leaves a typed web search off the disk, if a break were ever chosen by mistake
+                target: Target::Web { query: String::new() },
+                title: name.clone(),
+                detail: String::new(),
+                section: Section::Recent,
+                score: 0,
+                mosaic_break: Some(name),
+            },
+        })
+        .collect()
+}
+
+/// Inserts Mosaic group labels into the recent list. Order of the files themselves is unchanged.
+/// With labels off, the list is returned as it was.
+fn with_mosaic_breaks(items: Vec<Item>, mosaic_labels: bool) -> Vec<Item> {
+    if !mosaic_labels {
+        return items;
+    }
+    items_from_mosaic_rows(crate::mosaic::insert_breaks(&items, mosaic_item_path))
+}
+
+fn is_mosaic_break(item: &Item) -> bool {
+    item.mosaic_break.is_some()
+}
+
+/// The first row at or after `from` that can be chosen. Break rows are skipped; wraps if needed.
+fn selectable_index(items: &[Item], from: usize) -> usize {
+    let n = items.len();
+    if n == 0 {
+        return 0;
+    }
+    let start = from.min(n - 1);
+    if !is_mosaic_break(&items[start]) {
+        return start;
+    }
+    for step in 1..n {
+        let ix = (start + step) % n;
+        if !is_mosaic_break(&items[ix]) {
+            return ix;
+        }
+    }
+    start
+}
+
+/// Moves the selection by `dir` (+1 down, -1 up), skipping Mosaic break rows.
+fn step_selection(items: &[Item], selected: usize, dir: i32) -> usize {
+    let n = items.len();
+    if n == 0 {
+        return 0;
+    }
+    let mut ix = selected.min(n - 1);
+    for _ in 0..n {
+        ix = if dir >= 0 { (ix + 1) % n } else { (ix + n - 1) % n };
+        if !is_mosaic_break(&items[ix]) {
+            return ix;
+        }
+    }
+    selected.min(n - 1)
+}
+
 /// The Recycle Bin as a search result when the query matches its name: the interface language's
 /// name, and the English and Turkish names beside it, so "recycle" finds it in any language.
 /// `q` is folded, as in [`search_local`].
@@ -1198,7 +1282,7 @@ fn recycle_bin_item(q: &str, lift: &impl Fn(&Target) -> i32) -> Option<Item> {
     let title = t!("Geri dönüşüm kutusu");
     let s = [title, "Recycle Bin", "Geri dönüşüm kutusu"].iter().filter_map(|name| score_with(name, q, true)).max()?;
     let target = Target::RecycleBin;
-    Some(Item { score: s + lift(&target), title: title.to_string(), detail: t!("Klasör").to_string(), section: Section::Apps, target })
+    Some(Item { score: s + lift(&target), title: title.to_string(), detail: t!("Klasör").to_string(), section: Section::Apps, target, mosaic_break: None })
 }
 
 /// How well an app matches the folded query: by its display name, or a little lower by the file name of its program or a short
@@ -1223,7 +1307,7 @@ pub(crate) fn search_local(query: &str, engine: WebSearch, with_bookmarks: bool)
         .filter_map(|app| {
             let t = Target::App { id: app.id.clone(), name: app.name.clone() };
             let s = app_score(&app.id, &app.name, &q)?;
-            Some(Item { score: s + lift(&t), title: app.name.clone(), detail: String::new(), section: Section::Apps, target: t })
+            Some(Item { score: s + lift(&t), title: app.name.clone(), detail: String::new(), section: Section::Apps, target: t, mosaic_break: None })
         })
         .collect();
     // a run command, as Windows' search and the Run box have it: the query IS the name of a program (`dxdiag`, `regedit`,
@@ -1234,7 +1318,7 @@ pub(crate) fn search_local(query: &str, engine: WebSearch, with_bookmarks: bool)
         if !an_app_is_it {
             let folder = exe.parent().map(|d| d.display().to_string()).unwrap_or_default();
             let t = Target::Path { path: exe.clone(), dir: false };
-            a.push(Item { score: RUN_COMMAND + lift(&t), title: file_name(&exe), detail: format!("{} · {folder}", t!("Komut")), section: Section::Apps, target: t });
+            a.push(Item { score: RUN_COMMAND + lift(&t), title: file_name(&exe), detail: format!("{} · {folder}", t!("Komut")), section: Section::Apps, target: t, mosaic_break: None });
         }
     }
     a.sort_by_key(|i| std::cmp::Reverse(i.score));
@@ -1254,7 +1338,7 @@ pub(crate) fn search_local(query: &str, engine: WebSearch, with_bookmarks: bool)
                 let host = bm.url.split("://").nth(1).unwrap_or("").split('/').next().unwrap_or("").trim_start_matches("www.");
                 let s = score(&bm.name, &q).or_else(|| score(host, &q).map(|s| s - 100))?;
                 let t = Target::Url { url: bm.url.clone() };
-                Some(Item { score: s + lift(&t), title: bm.name.clone(), detail: host.to_string(), section: Section::Bookmarks, target: t })
+                Some(Item { score: s + lift(&t), title: bm.name.clone(), detail: host.to_string(), section: Section::Bookmarks, target: t, mosaic_break: None })
             })
             .collect();
         b.sort_by_key(|i| std::cmp::Reverse(i.score));
@@ -1267,6 +1351,7 @@ pub(crate) fn search_local(query: &str, engine: WebSearch, with_bookmarks: bool)
         detail: engine_name(engine).to_string(),
         section: Section::Web,
         score: 0,
+        mosaic_break: None,
     });
     items
 }
@@ -1349,7 +1434,7 @@ pub(crate) fn search_files(query: &str, index_on: bool) -> FilesFound {
         .into_iter()
         .map(|(s, p)| {
             let target = Target::Path { path: p.clone(), dir: false };
-            Item { score: s + lift(&target), title: file_name(&p), detail: p.parent().map(|d| d.display().to_string()).unwrap_or_default(), section: Section::Files, target }
+            Item { score: s + lift(&target), title: file_name(&p), detail: p.parent().map(|d| d.display().to_string()).unwrap_or_default(), section: Section::Files, target, mosaic_break: None }
         })
         .collect();
     f.sort_by_key(|i| std::cmp::Reverse(i.score));
@@ -1785,8 +1870,8 @@ impl QuickSearch {
         let generation = self.generation;
         let query = self.input.read(cx).value().to_string();
         let s = cx.global::<Settings>();
-        let (engine, with_bookmarks, index_on, show_recent) = (s.web_search, s.quick_search_bookmarks, s.name_index, s.quick_search_recent);
-        let work = cx.background_spawn(async move { search(&query, engine, with_bookmarks, index_on, show_recent) });
+        let (engine, with_bookmarks, index_on, show_recent, mosaic_labels) = (s.web_search, s.quick_search_bookmarks, s.name_index, s.quick_search_recent, s.mosaic_context_enabled);
+        let work = cx.background_spawn(async move { search(&query, engine, with_bookmarks, index_on, show_recent, mosaic_labels) });
         self._search = Some(cx.spawn(async move |this, cx| {
             let found = work.await;
             let _ = this.update(cx, |this, cx| {
@@ -1797,7 +1882,7 @@ impl QuickSearch {
                 this.index_building = found.index_building;
                 this.index_off = found.index_off;
                 this.items_generation = generation;
-                this.selected = 0;
+                this.selected = selectable_index(&this.items, 0);
                 this.reveal = true;
                 cx.notify();
                 if let Some(how) = this.pending.take() {
@@ -1812,16 +1897,29 @@ impl QuickSearch {
     fn forget_recent(&mut self, row: Option<usize>, cx: &mut Context<Self>) {
         match row {
             Some(ix) => {
-                let Some(item) = self.items.get(ix).filter(|i| i.section == Section::Recent) else { return };
+                let Some(item) = self.items.get(ix).filter(|i| i.section == Section::Recent && i.mosaic_break.is_none()) else { return };
                 forget(Some(&item.target.key()));
+                let keep = (self.selected != ix)
+                    .then(|| self.items.get(self.selected).filter(|i| i.mosaic_break.is_none()).map(|i| i.target.key()))
+                    .flatten();
                 self.items.remove(ix);
+                // a group with nothing left under it must not keep its label
+                let mosaic_labels = cx.global::<Settings>().mosaic_context_enabled;
+                self.items = with_mosaic_breaks(self.items.iter().filter(|i| i.mosaic_break.is_none()).cloned().collect(), mosaic_labels);
+                if let Some(key) = keep {
+                    if let Some(at) = self.items.iter().position(|i| i.mosaic_break.is_none() && i.target.key() == key) {
+                        self.selected = at;
+                        cx.notify();
+                        return;
+                    }
+                }
             }
             None => {
                 forget(None);
                 self.items.retain(|i| i.section != Section::Recent);
             }
         }
-        self.selected = self.selected.min(self.items.len().saturating_sub(1));
+        self.selected = selectable_index(&self.items, self.selected.min(self.items.len().saturating_sub(1)));
         cx.notify();
     }
 
@@ -1831,6 +1929,9 @@ impl QuickSearch {
             return;
         }
         let Some(item) = self.items.get(self.selected).cloned() else { return };
+        if item.mosaic_break.is_some() {
+            return;
+        }
         let engine = cx.global::<Settings>().web_search;
         let how = how.for_target(&item.target);
         match (&item.target, how) {
@@ -2286,6 +2387,11 @@ impl Render for QuickSearch {
                 selected_child = row;
             }
             child += 1;
+            if let Some(label) = item.mosaic_break.as_ref() {
+                // one muted line: no icon, no hover, and it cannot be opened
+                list = list.child(div().px_2().py_1().text_xs().text_color(p.text_tertiary).child(label.clone()));
+                continue;
+            }
             let sel = ix == self.selected;
             let title: SharedString = match &item.target {
                 Target::Web { query } => format!("\u{201c}{query}\u{201d} {}", t!("için webde ara")).into(),
@@ -2488,7 +2594,7 @@ impl Render for QuickSearch {
                 }
                 match key {
                     "down" if n > 0 => {
-                        this.selected = (this.selected + 1) % n;
+                        this.selected = step_selection(&this.items, this.selected, 1);
                         this.reveal = true;
                         // the keyboard stays in the search box while it walks the list, so typing keeps working (issue 2287)
                         this.input.update(cx, |s, cx| s.focus(window, cx));
@@ -2496,7 +2602,7 @@ impl Render for QuickSearch {
                         cx.notify();
                     }
                     "up" if n > 0 => {
-                        this.selected = (this.selected + n - 1) % n;
+                        this.selected = step_selection(&this.items, this.selected, -1);
                         this.reveal = true;
                         this.input.update(cx, |s, cx| s.focus(window, cx));
                         cx.stop_propagation();
@@ -2504,12 +2610,12 @@ impl Render for QuickSearch {
                     }
                     // Tab and Shift+Tab walk the results as the arrows do (#2743)
                     "tab" if n > 0 && !m.control && !m.alt && !m.platform => {
-                        this.selected = (this.selected + if m.shift { n - 1 } else { 1 }) % n;
+                        this.selected = step_selection(&this.items, this.selected, if m.shift { -1 } else { 1 });
                         this.reveal = true;
                         cx.stop_propagation();
                         cx.notify();
                     }
-                    "delete" if m.shift && this.items.get(this.selected).is_some_and(|i| i.section == Section::Recent) => {
+                    "delete" if m.shift && this.items.get(this.selected).is_some_and(|i| i.section == Section::Recent && i.mosaic_break.is_none()) => {
                         cx.stop_propagation();
                         let ix = this.selected;
                         this.forget_recent(Some(ix), cx);
@@ -2860,7 +2966,7 @@ mod tests {
         let look_up = |path: &std::path::Path, dir| {
             let path_text = path.display();
             [path_text.to_string(), format!("  \"{path_text}\"  "), format!("'{path_text}'")]
-                .map(|query| (search(&query, WebSearch::Google, false, false, false), path.to_path_buf(), dir))
+                .map(|query| (search(&query, WebSearch::Google, false, false, false, false), path.to_path_buf(), dir))
         };
         let results = look_up(&file, false).into_iter().chain(look_up(&folder, true));
         let missing = super::direct_file_path(&folder.join("missing.png").display().to_string());
@@ -2928,7 +3034,7 @@ mod tests {
             ("http://[::1]:8080/test", "http://[::1]:8080/test"),
             ("www.example.com/path", "https://www.example.com/path"),
         ] {
-            let found = search(query, WebSearch::Google, false, false, false);
+            let found = search(query, WebSearch::Google, false, false, false, false);
             assert_eq!(found.items.len(), 1);
             let item = &found.items[0];
             assert_eq!(item.section, Section::Web);
@@ -2997,13 +3103,13 @@ mod pick_tests {
     const NOW: u64 = 1_800_000_000;
 
     fn app(name: &str, score: i32) -> Item {
-        Item { target: Target::App { id: format!("id-{name}"), name: name.into() }, title: name.into(), detail: String::new(), section: Section::Apps, score }
+        Item { target: Target::App { id: format!("id-{name}"), name: name.into() }, title: name.into(), detail: String::new(), section: Section::Apps, score, mosaic_break: None }
     }
     fn file(path: &str, score: i32) -> Item {
-        Item { target: Target::Path { path: PathBuf::from(path), dir: false }, title: path.into(), detail: String::new(), section: Section::Files, score }
+        Item { target: Target::Path { path: PathBuf::from(path), dir: false }, title: path.into(), detail: String::new(), section: Section::Files, score, mosaic_break: None }
     }
     fn web(q: &str) -> Item {
-        Item { target: Target::Web { query: q.into() }, title: q.into(), detail: String::new(), section: Section::Web, score: 0 }
+        Item { target: Target::Web { query: q.into() }, title: q.into(), detail: String::new(), section: Section::Web, score: 0, mosaic_break: None }
     }
 
     #[test]
@@ -3188,6 +3294,79 @@ mod pick_tests {
         assert!(!should_close_after_drag(0, 42, 42), "cancelled while quick search still has focus");
         assert!(should_close_after_drag(0, 42, 7), "cancelled after another window took focus");
         assert!(should_close_after_drag(0, 0, 0));
+    }
+}
+
+#[cfg(test)]
+mod mosaic_recent_tests {
+    use std::path::PathBuf;
+
+    use super::{Item, Section, Target, items_from_mosaic_rows, mosaic_item_path, selectable_index, step_selection, with_mosaic_breaks};
+
+    fn recent_file(path: &str) -> Item {
+        Item {
+            target: Target::Path { path: PathBuf::from(path), dir: false },
+            title: path.into(),
+            detail: String::new(),
+            section: Section::Recent,
+            score: 0,
+            mosaic_break: None,
+        }
+    }
+
+    fn recent_app(name: &str) -> Item {
+        Item {
+            target: Target::App { id: format!("id-{name}"), name: name.into() },
+            title: name.into(),
+            detail: String::new(),
+            section: Section::Recent,
+            score: 0,
+            mosaic_break: None,
+        }
+    }
+
+    fn break_row(name: &str) -> Item {
+        Item {
+            target: Target::Web { query: String::new() },
+            title: name.into(),
+            detail: String::new(),
+            section: Section::Recent,
+            score: 0,
+            mosaic_break: Some(name.into()),
+        }
+    }
+
+    #[test]
+    fn hypersearch_recents_get_a_label_when_the_mosaic_group_changes() {
+        let items = vec![
+            recent_file("/mosaic/a.md"),
+            recent_file("/mosaic/b.md"),
+            recent_app("Notepad"),
+            recent_file("/outside.txt"),
+            recent_file("/mosaic/c.md"),
+        ];
+        let rows = rf_mosaic::insert_breaks(&items, mosaic_item_path, |p| match p.to_str() {
+            Some("/mosaic/a.md") | Some("/mosaic/b.md") => Some("Work".into()),
+            Some("/mosaic/c.md") => Some("Docs".into()),
+            _ => None,
+        });
+        let shown = items_from_mosaic_rows(rows);
+        let labels: Vec<Option<&str>> = shown.iter().map(|i| i.mosaic_break.as_deref()).collect();
+        assert_eq!(labels, vec![Some("Work"), None, None, None, None, Some("Docs"), None]);
+        let titles: Vec<&str> = shown.iter().filter(|i| i.mosaic_break.is_none()).map(|i| i.title.as_str()).collect();
+        assert_eq!(titles, vec!["/mosaic/a.md", "/mosaic/b.md", "Notepad", "/outside.txt", "/mosaic/c.md"]);
+        assert_eq!(with_mosaic_breaks(items.clone(), false), items, "labels stay off until the setting is on");
+    }
+
+    #[test]
+    fn keyboard_and_the_first_pick_skip_mosaic_break_rows() {
+        let items = vec![break_row("Work"), recent_file("/mosaic/a.md"), break_row("Docs"), recent_file("/mosaic/c.md")];
+        assert_eq!(selectable_index(&items, 0), 1);
+        assert_eq!(step_selection(&items, 1, 1), 3);
+        assert_eq!(step_selection(&items, 3, 1), 1, "wraps past the first label");
+        assert_eq!(step_selection(&items, 1, -1), 3);
+        assert_eq!(step_selection(&items, 3, -1), 1);
+        assert_eq!(selectable_index(&items, 2), 3);
     }
 }
 
