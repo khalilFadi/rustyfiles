@@ -236,6 +236,26 @@ fn sort_recent(items: &mut [places::Recent], sort: RecentSort) {
     }
 }
 
+/// A line of Home's Recent list after Mosaic labels are put in. The index is among the files only, the same index
+/// `HomeGroup` and `picked(5, i)` use, so a label cannot be selected.
+enum HomeRecentDraw {
+    Label(String),
+    Item { index: usize, recent: places::Recent },
+}
+
+/// Gives each recent file its index among the files. Group labels stay unindexed.
+fn home_recent_draw(rows: Vec<rf_mosaic::Row<places::Recent>>) -> Vec<HomeRecentDraw> {
+    let mut index = 0usize;
+    rows.into_iter().map(|row| match row {
+        rf_mosaic::Row::Break(name) => HomeRecentDraw::Label(name),
+        rf_mosaic::Row::Item(recent) => {
+            let at = index;
+            index += 1;
+            HomeRecentDraw::Item { index: at, recent }
+        }
+    }).collect()
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GroupBy {
     None,
@@ -13843,6 +13863,7 @@ impl FolderView {
         let recent_filtered_out = has_any_recent && recent.is_empty();
         let has_devices = has_devices && shown("devices");
         if has_recent {
+            // files only: Mosaic labels drawn between them are not tiles the arrow keys can land on
             nav.push(HomeGroup { cols: 1, items: recent.iter().map(|r| (r.target.clone(), r.is_dir)).collect(), names: recent.iter().map(|r| r.name.clone()).collect(), kind: 5 });
         }
         self.home_groups = nav;
@@ -13865,7 +13886,32 @@ impl FolderView {
             130.
         };
         let windows_icons = cx.global::<crate::settings::Settings>().windows_placeholder_icons;
-        for (i, (r, time)) in recent.into_iter().zip(recent_times).enumerate() {
+        // Mosaic group labels sit between the recent items and are not in `home_groups`, so a key or `picked(5, i)` still names a file.
+        // The feed is already sorted; `insert_breaks` only walks that order when labels are on.
+        let recent_draw = if has_recent {
+            home_recent_draw(crate::mosaic::insert_breaks(&recent, |r| r.target.as_path()))
+        } else {
+            Vec::new()
+        };
+        for row in recent_draw {
+            let (i, r, time) = match row {
+                HomeRecentDraw::Label(label) => {
+                    recent_list = recent_list.child(
+                        div()
+                            .px_2()
+                            .py_1()
+                            .text_xs()
+                            .text_color(p.text_tertiary)
+                            .when(crate::i18n::active().is_rtl(), |d| d.flex())
+                            .child(crate::rtl::display_text(&label)),
+                    );
+                    continue;
+                }
+                HomeRecentDraw::Item { index, recent: r } => {
+                    let time = recent_times.get(index).cloned().unwrap_or_default();
+                    (index, r, time)
+                }
+            };
             // the marks item_icon gives a folder: a known or customised folder keeps its own Windows picture (issue 3025)
             let e = rf_core::Entry::new(&r.name, if r.is_dir { rf_core::EntryKind::Dir } else { rf_core::EntryKind::File }, 0, 0, 0, if r.is_dir { 0x10 | 0x1 } else { 0x20 });
             let cat = icons::category(&e);
@@ -19208,6 +19254,51 @@ mod recent_sort_tests {
         let mut v = vec![r("b", Some(5)), r("a", Some(1))];
         sort_recent(&mut v, RecentSort::Opened);
         assert_eq!(v.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(), ["b", "a"]);
+    }
+}
+#[cfg(test)]
+mod home_recent_mosaic_tests {
+    use super::{HomeRecentDraw, home_recent_draw};
+    use crate::places::Recent;
+    use std::path::PathBuf;
+
+    fn r(name: &str) -> Recent {
+        Recent { name: name.into(), target: PathBuf::from(name), used_ms: 0, is_dir: false, size: None, created_ms: None }
+    }
+
+    #[test]
+    fn group_labels_do_not_take_a_recent_item_index() {
+        let rows = vec![
+            rf_mosaic::Row::Break("Studio".into()),
+            rf_mosaic::Row::Item(r("a.txt")),
+            rf_mosaic::Row::Item(r("b.txt")),
+            rf_mosaic::Row::Break("Lab".into()),
+            rf_mosaic::Row::Item(r("c.txt")),
+        ];
+        let draw = home_recent_draw(rows);
+        let items: Vec<(usize, &str)> = draw
+            .iter()
+            .filter_map(|row| match row {
+                HomeRecentDraw::Item { index, recent } => Some((*index, recent.name.as_str())),
+                HomeRecentDraw::Label(_) => None,
+            })
+            .collect();
+        assert_eq!(items, [(0, "a.txt"), (1, "b.txt"), (2, "c.txt")]);
+        assert!(matches!(&draw[0], HomeRecentDraw::Label(n) if n == "Studio"));
+        assert!(matches!(&draw[3], HomeRecentDraw::Label(n) if n == "Lab"));
+    }
+
+    #[test]
+    fn without_labels_the_indices_are_the_list_order() {
+        let rows = vec![rf_mosaic::Row::Item(r("b")), rf_mosaic::Row::Item(r("a"))];
+        let draw = home_recent_draw(rows);
+        match draw.as_slice() {
+            [HomeRecentDraw::Item { index: 0, recent: first }, HomeRecentDraw::Item { index: 1, recent: second }] => {
+                assert_eq!(first.name, "b");
+                assert_eq!(second.name, "a");
+            }
+            _ => panic!("expected two items in feed order"),
+        }
     }
 }
 #[cfg(test)]
