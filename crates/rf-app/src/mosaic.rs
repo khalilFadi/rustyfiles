@@ -12,11 +12,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use crate::settings::Settings;
 
 static ENABLED: AtomicBool = AtomicBool::new(false);
+static HUB_LISTING: AtomicBool = AtomicBool::new(false);
 
 /// Remember whether labels are on, and hand the path and hub settings to the crate.
 pub fn apply_from_settings(s: &Settings) {
     ENABLED.store(s.mosaic_context_enabled, Ordering::Relaxed);
-    rf_mosaic::configure(config_from_settings(s));
+    HUB_LISTING.store(s.mosaic_hub_enabled, Ordering::Relaxed);
+    let config = config_from_settings(s);
+    rf_mosaic::configure(config.clone());
+    crate::mosaic_hub::remember(&config);
 }
 
 /// Paths and hub settings from Settings. Empty strings stay empty so the crate can apply the environment.
@@ -32,6 +36,11 @@ pub fn config_from_settings(s: &Settings) -> rf_mosaic::MosaicConfig {
 
 pub fn enabled() -> bool {
     ENABLED.load(Ordering::Relaxed)
+}
+
+/// Folder listing of Mosaic Context groups. Off until its own switch is on.
+pub fn hub_listing_enabled() -> bool {
+    HUB_LISTING.load(Ordering::Relaxed)
 }
 
 /// Named Mosaic group for `path`, or `None` when labels are off, the file is ungrouped, or Mosaic is missing.
@@ -106,6 +115,7 @@ mod tests {
         let _guard = lock();
         apply_from_settings(&Settings::default());
         assert!(!enabled());
+        assert!(!hub_listing_enabled());
         assert!(!config_from_settings(&Settings::default()).hub_enabled);
         assert_eq!(context_for_path(Path::new("/tmp/mosaic-off.txt")), None);
         let items = [PathBuf::from("/a"), PathBuf::from("/b")];
@@ -121,6 +131,7 @@ mod tests {
         on.mosaic_local_api_token = "  hub-token  ".into();
         apply_from_settings(&on);
         assert!(enabled());
+        assert!(hub_listing_enabled());
         let cfg = config_from_settings(&on);
         assert_eq!(cfg.files_root, PathBuf::from("/no/such/mosaic-root"));
         assert_eq!(cfg.database_path, PathBuf::from("/no/such/mosaic.db"));

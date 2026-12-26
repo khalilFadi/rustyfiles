@@ -136,6 +136,7 @@ mod ui_stall;
 mod network_menu;
 mod settings_find;
 mod mosaic;
+mod mosaic_hub;
 mod places;
 mod restart_windows;
 mod settings;

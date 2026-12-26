@@ -1772,6 +1772,64 @@ fn view_of_kept(entries: &[Entry], sorted: Arc<Vec<u32>>, keep: Option<&dyn Fn(u
     View { visible: v, sorted, rows, row_of_vi, spec: (filter.clone(), sort, group, then), len: entries.len() }
 }
 
+/// Hub overlay rows: API group order, filter applied, user sort and Group by ignored.
+fn mosaic_view(entries: &[Entry], groups: &[Option<String>], filter: &Filter, sort: SortSpec, then: SortThen, group: GroupBy) -> View {
+    let order: Vec<u32> = (0..entries.len() as u32).collect();
+    let visible = filter.filter_indices(entries, &order);
+    let mut rows = Vec::new();
+    let mut row_of_vi = Vec::new();
+    let mut current: Option<Option<String>> = None;
+    let mut header_ix = 0;
+    for (vi, &ei) in visible.iter().enumerate() {
+        let g = groups.get(ei as usize).cloned().flatten();
+        if current.as_ref() != Some(&g) {
+            current = Some(g.clone());
+            if let Some(name) = g.as_ref().filter(|n| !n.is_empty()) {
+                header_ix = rows.len();
+                rows.push(Row::Header(name.clone().into(), 0));
+            }
+        }
+        if g.as_ref().is_some_and(|n| !n.is_empty()) {
+            if let Some(Row::Header(_, n)) = rows.get_mut(header_ix) {
+                *n += 1;
+            }
+        }
+        row_of_vi.push(rows.len());
+        rows.push(Row::Item(vi));
+    }
+    View { visible, sorted: Arc::new(order), rows, row_of_vi, spec: (filter.clone(), sort, group, then), len: entries.len() }
+}
+
+fn mosaic_view_kept(entries: &[Entry], groups: &[Option<String>], keep: &[u32], filter: &Filter, sort: SortSpec, then: SortThen, group: GroupBy) -> View {
+    let mut view = mosaic_view(entries, groups, filter, sort, then, group);
+    let keep: std::collections::HashSet<u32> = keep.iter().copied().collect();
+    view.visible.retain(|i| keep.contains(i));
+    let visible = view.visible.clone();
+    view.rows.clear();
+    view.row_of_vi.clear();
+    let mut current: Option<Option<String>> = None;
+    let mut header_ix = 0;
+    for (vi, &ei) in visible.iter().enumerate() {
+        let g = groups.get(ei as usize).cloned().flatten();
+        if current.as_ref() != Some(&g) {
+            current = Some(g.clone());
+            if let Some(name) = g.as_ref().filter(|n| !n.is_empty()) {
+                header_ix = view.rows.len();
+                view.rows.push(Row::Header(name.clone().into(), 0));
+            }
+        }
+        if g.as_ref().is_some_and(|n| !n.is_empty()) {
+            if let Some(Row::Header(_, n)) = view.rows.get_mut(header_ix) {
+                *n += 1;
+            }
+        }
+        view.row_of_vi.push(view.rows.len());
+        view.rows.push(Row::Item(vi));
+    }
+    view.visible = visible;
+    view
+}
+
 enum Msg {
     Batch(Vec<Entry>),
     /// Final sorted view computed on the listing thread (keeps big sorts off the UI thread).
@@ -1797,6 +1855,8 @@ enum Msg {
     /// Linux: an unmounted block device (`/dev/...`) was mounted at this real mount point.
     #[cfg(target_os = "linux")]
     Mounted(PathBuf),
+    /// Mosaic owner-root overlay (or a disk fallback with a status line). Sent from the listing thread.
+    Mosaic(crate::mosaic_hub::Listing),
     Done(Result<usize, String>),
 }
 
@@ -2226,6 +2286,16 @@ pub struct FolderView {
     tag_paths: Vec<PathBuf>,
     /// Shell folders only: what the shell knows about each entry (aligned with `entries`).
     pub(crate) shell_items: Vec<rf_win::shellfolder::ShellChild>,
+    /// Mosaic owner-root listing: hub fields aligned with `entries`. Drive-only rows have no disk path.
+    mosaic_hub: Vec<Option<crate::mosaic_hub::MosaicHubMeta>>,
+    /// Mosaic group name of each entry while the hub overlay is on. Disk-only extras are `None`.
+    mosaic_groups: Vec<Option<String>>,
+    /// Hub fields and groups by entry name, so a watcher patch can put them back after the order changes.
+    mosaic_by_name: HashMap<String, (Option<crate::mosaic_hub::MosaicHubMeta>, Option<String>)>,
+    /// True while this folder is showing a merged hub tree. Sort and Group by stay ignored.
+    mosaic_overlay: bool,
+    /// Hub unavailable or 401, shown as a muted line above the list.
+    mosaic_notice: Option<crate::mosaic_hub::Notice>,
     /// Parsing names of the items shown from a kept list that the listing now running has not found again (Msg::ShellKept).
     shell_kept: std::collections::HashSet<String>,
     /// Where each item shown from a kept list stands (`shell_items`), so the listing's fresher reading of it replaces it there.
@@ -2894,6 +2964,11 @@ impl FolderView {
             parents: Vec::new(),
             tag_paths: Vec::new(),
             shell_items: Vec::new(),
+            mosaic_hub: Vec::new(),
+            mosaic_groups: Vec::new(),
+            mosaic_by_name: HashMap::new(),
+            mosaic_overlay: false,
+            mosaic_notice: None,
             shell_kept: std::collections::HashSet::new(),
             shell_kept_ix: HashMap::new(),
             shell_merge_wait: None,
@@ -4856,6 +4931,11 @@ impl FolderView {
             self.photo_aspects.clear();
             self.parents.clear();
             self.shell_items.clear();
+            self.mosaic_hub.clear();
+            self.mosaic_groups.clear();
+            self.mosaic_by_name.clear();
+            self.mosaic_overlay = false;
+            self.mosaic_notice = None;
             self.shell_kept.clear();
             self.shell_kept_ix.clear();
             self.shell_merge_wait = None;
@@ -5318,6 +5398,8 @@ impl FolderView {
                 .ok();
         } else {
         let spec = (self.filter.clone(), self.sort, self.group, self.sort_then);
+        // Hub overlay talks to Mosaic on this listing thread, never on the interface thread.
+        let mosaic_try = crate::mosaic_hub::may_overlay(&path);
         // a folder another launch handed over is being read already, since its line arrived (launch_prefetch)
         let ahead = if soft { None } else { crate::launch_prefetch::take(&path) };
         std::thread::Builder::new()
@@ -5339,7 +5421,11 @@ impl FolderView {
                     None => match ahead {
                         Some((rx, ahead_cancel)) => crate::launch_prefetch::relay(rx, ahead_cancel, &|| cancel.load(Ordering::Relaxed), &mut |b| {
                             all.extend(b.iter().cloned());
-                            let _ = tx2.unbounded_send(Msg::Batch(b));
+                            if mosaic_try {
+                                deferred = true;
+                            } else {
+                                let _ = tx2.unbounded_send(Msg::Batch(b));
+                            }
                         }),
                         None => {
                             #[cfg(target_os = "linux")]
@@ -5363,8 +5449,9 @@ impl FolderView {
                             let list_path = path.clone();
                             rf_win::list_dir(&list_path, 512, &|| cancel.load(Ordering::Relaxed), &mut |b| {
                                 // A soft reload keeps showing the previous listing until Done.
+                                // A Mosaic owner root waits for the hub merge, so the disk order is not shown first.
                                 // Build its replacement once and hand it over after sorting.
-                                if soft {
+                                if soft || mosaic_try {
                                     deferred = true;
                                     all.extend(b);
                                 } else {
@@ -5385,7 +5472,11 @@ impl FolderView {
                         match rf_win::network::sign_in_place(&path) {
                             Some(place) if rf_win::network::sign_in(&place) => rf_win::list_dir(&path, 512, &|| cancel.load(Ordering::Relaxed), &mut |b| {
                                 all.extend(b.iter().cloned());
-                                let _ = tx2.unbounded_send(Msg::Batch(b));
+                                if mosaic_try {
+                                    deferred = true;
+                                } else {
+                                    let _ = tx2.unbounded_send(Msg::Batch(b));
+                                }
                             })
                             .map_err(|e| e.to_string()),
                             _ => Err(e),
@@ -5393,12 +5484,30 @@ impl FolderView {
                     }
                     r => r,
                 };
+                let mosaic = (r.is_ok() && mosaic_try && !cancel.load(Ordering::Relaxed))
+                    .then(|| crate::mosaic_hub::overlay(&path, &all))
+                    .flatten();
+                if let Some(listing) = mosaic.as_ref() {
+                    if listing.overlay {
+                        all = listing.entries.clone();
+                        deferred = true;
+                    }
+                }
                 // (a sort by tag or path is made from ranks the view makes after the listing: a by-name view
                 // made here would be thrown away)
-                let view = (r.is_ok() && !cancel.load(Ordering::Relaxed) && !spec.1.key.needs_ranks())
-                    .then(|| compute_view(&all, &spec.0, spec.1, spec.3, spec.2, None));
+                let view = if mosaic.as_ref().is_some_and(|l| l.overlay) {
+                    (r.is_ok() && !cancel.load(Ordering::Relaxed)).then(|| {
+                        mosaic_view(&all, &mosaic.as_ref().unwrap().groups, &spec.0, spec.1, spec.3, spec.2)
+                    })
+                } else {
+                    (r.is_ok() && !cancel.load(Ordering::Relaxed) && !spec.1.key.needs_ranks())
+                        .then(|| compute_view(&all, &spec.0, spec.1, spec.3, spec.2, None))
+                };
                 if deferred {
                     let _ = tx.unbounded_send(Msg::Batch(all));
+                }
+                if let Some(listing) = mosaic {
+                    let _ = tx.unbounded_send(Msg::Mosaic(listing));
                 }
                 if let Some(view) = view {
                     let _ = tx.unbounded_send(Msg::View(view));
@@ -5486,6 +5595,7 @@ impl FolderView {
                 Msg::ShellAddress(a) => self.shell_address = Some(a),
                 Msg::Stage(s) => self.search_stage = Some(s),
                 Msg::LibrarySave(file, dir) => self.library_save = Some((file, dir)),
+                Msg::Mosaic(listing) => self.apply_mosaic_listing(listing),
                 Msg::Done(r) => {
                     done = true;
                     self.loading = false;
@@ -5763,6 +5873,7 @@ impl FolderView {
                         if p.is_empty() { *p = b; } else { p.extend(b); }
                     }
                 }
+                Msg::Mosaic(listing) => self.apply_mosaic_listing(listing),
                 Msg::Hits(..) | Msg::Shell(..) | Msg::ShellKept(..) | Msg::ShellName(_) | Msg::ShellTrail(_) | Msg::ShellAddress(_) | Msg::Stage(_) | Msg::LibrarySave(..) => {}
                 #[cfg(target_os = "linux")]
                 Msg::Mounted(at) => {
@@ -5812,6 +5923,7 @@ impl FolderView {
         }
         let Some(new_entries) = self.soft_pending.take() else { return };
         self.swap_in(new_entries, view, None, None, cx);
+        self.realign_mosaic();
     }
 
     /// Changed entries read from the disk (the folder watcher): `found` is each changed name
@@ -5860,6 +5972,7 @@ impl FolderView {
         };
         self.soft_started = Instant::now();
         self.swap_in(fresh, None, sorted, Some((&remap, kept)), cx);
+        self.realign_mosaic();
     }
 
     /// Puts a new listing of the same folder in place, keeping the selection, the cursor and a
@@ -5966,6 +6079,11 @@ impl FolderView {
     /// made on a background thread and the old order stays on the screen until it is ready: sorting 100,000 names took about 130 ms
     /// of a frozen window. A result that comes after the user did anything that makes another view is dropped (`view_job`).
     fn rebuild_after_sort(&mut self, cx: &mut Context<Self>) {
+        // Hub groups keep the API order; a background name/size sort would scramble them.
+        if self.mosaic_overlay {
+            self.rebuild_visible();
+            return;
+        }
         let cached = matches!(&self.sorted_cache, Some((sort, generation, s)) if *sort == self.sort && *generation == self.entries_gen && s.len() == self.entries.len());
         if !sort_click_off_thread(self.loading, self.entries.len(), self.group, self.sort) || cached {
             self.rebuild_visible();
@@ -5993,6 +6111,16 @@ impl FolderView {
     }
 
     fn rebuild_visible(&mut self) {
+        if self.mosaic_overlay && self.mosaic_groups.len() == self.entries.len() {
+            let mut view = mosaic_view(&self.entries, &self.mosaic_groups, &self.filter, self.sort, self.sort_then, self.group);
+            if let Some(paths) = self.filter.picks.tagged_paths() {
+                let tagged = |i: u32| self.entries[i as usize].is_dir() || self.path_of(i).is_some_and(|p| paths.contains(&rf_core::navtree::norm(&p)));
+                let keep: Vec<u32> = view.visible.iter().copied().filter(|&i| tagged(i)).collect();
+                view = mosaic_view_kept(&self.entries, &self.mosaic_groups, &keep, &self.filter, self.sort, self.sort_then, self.group);
+            }
+            self.install_view(view);
+            return;
+        }
         let view = {
             let tags = self.tag_snap.clone();
             let win = self.win_tags.clone();
@@ -6033,6 +6161,50 @@ impl FolderView {
             }
         };
         self.install_view(view);
+    }
+
+    fn apply_mosaic_listing(&mut self, listing: crate::mosaic_hub::Listing) {
+        self.mosaic_notice = listing.notice;
+        self.mosaic_overlay = listing.overlay;
+        self.mosaic_hub = listing.meta;
+        self.mosaic_groups = listing.groups;
+        self.mosaic_by_name.clear();
+        if !listing.overlay {
+            return;
+        }
+        for (i, entry) in listing.entries.iter().enumerate() {
+            self.mosaic_by_name.insert(
+                entry.name.to_string(),
+                (self.mosaic_hub.get(i).cloned().flatten(), self.mosaic_groups.get(i).cloned().flatten()),
+            );
+        }
+    }
+
+    /// Watcher patches keep names; hub meta and groups follow the name, and a new disk file is an extra.
+    fn realign_mosaic(&mut self) {
+        if !self.mosaic_overlay {
+            if self.mosaic_hub.len() != self.entries.len() {
+                self.mosaic_hub.clear();
+                self.mosaic_groups.clear();
+            }
+            return;
+        }
+        let mut meta = Vec::with_capacity(self.entries.len());
+        let mut groups = Vec::with_capacity(self.entries.len());
+        for entry in self.entries.iter() {
+            match self.mosaic_by_name.get(&*entry.name) {
+                Some((m, g)) => {
+                    meta.push(m.clone());
+                    groups.push(g.clone());
+                }
+                None => {
+                    meta.push(None);
+                    groups.push(None);
+                }
+            }
+        }
+        self.mosaic_hub = meta;
+        self.mosaic_groups = groups;
     }
 
     /// Path → (order, name) of the first tag of every tagged item (for grouping by tag).
@@ -10230,6 +10402,10 @@ impl FolderView {
             return None;
         }
         let name = &*self.entries.get(ei as usize)?.name;
+        // Drive-only Mosaic rows are not files in this folder (plan: path_of is None).
+        if crate::mosaic_hub::drive_only(self.mosaic_hub.get(ei as usize).and_then(|m| m.as_ref()), self.location().path(), name) {
+            return None;
+        }
         let dir = self.parent_of(ei)?;
         // a rename that has landed on the disk but not yet in the listing: the item is already under its new name (issues 580 and
         // 581: Enter pressed again at once opened the old name, "the folder does not exist")
@@ -11013,6 +11189,43 @@ impl FolderView {
         Some(folder.child(&item.name)?.address())
     }
 
+    /// Hub Drive shortcuts and rows that only have an `open_url`. True when this function handled the open.
+    fn open_mosaic_entry(&mut self, ei: u32, cx: &mut Context<Self>) -> bool {
+        let meta = self.mosaic_hub.get(ei as usize).and_then(|m| m.as_ref());
+        let path = self.path_of(ei);
+        let is_dir = self.entries.get(ei as usize).is_some_and(|e| e.is_dir());
+        match crate::mosaic_hub::activate(meta, path.as_deref(), is_dir) {
+            Some(crate::mosaic_hub::Activate::Url(url)) => {
+                crate::mosaic_hub::open_url(url);
+                true
+            }
+            Some(crate::mosaic_hub::Activate::Folder(path)) => {
+                if cx.global::<crate::settings::Settings>().open_folders_in_new_tab {
+                    cx.emit(FolderEvent::OpenInNewTab(Location::Path(path)));
+                } else {
+                    self.navigate(Location::Path(path), cx);
+                }
+                true
+            }
+            Some(crate::mosaic_hub::Activate::File(_)) | None => false,
+        }
+    }
+
+    fn mosaic_banner(&self, p: &Palette) -> Option<AnyElement> {
+        let notice = self.mosaic_notice?;
+        Some(
+            div()
+                .id("mosaic-hub-notice")
+                .w_full()
+                .px_3()
+                .py_1()
+                .text_xs()
+                .text_color(p.text_tertiary)
+                .child(notice.text())
+                .into_any_element(),
+        )
+    }
+
     fn open_entry(&mut self, ei: u32, cx: &mut Context<Self>) {
         if self.location().cloud_address().is_some() {
             #[cfg(windows)]
@@ -11034,6 +11247,9 @@ impl FolderView {
             return;
         }
         if matches!(self.location(), Location::Shell { .. }) && self.open_shell_entry(ei, cx) {
+            return;
+        }
+        if self.open_mosaic_entry(ei, cx) {
             return;
         }
         // Enter right after a rename (issues 580 and 581, again on 1.0.6: "quickly pressing Enter after renaming doesn't open it"): the
@@ -13135,6 +13351,7 @@ impl FolderView {
                         this.drop_here(paths, cx);
                     }))
                     .children(parent_row)
+                    .children(self.mosaic_banner(p))
                     .child(body)
                     // (after the list, so over it: drawn before it the box was hidden behind the items' fills and pictures, issue 5551)
                     .children(self.render_marquee(p))
