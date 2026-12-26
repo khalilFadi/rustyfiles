@@ -6667,6 +6667,7 @@ dependencies = [
  "rf-elevate",
  "rf-i18n",
  "rf-linux",
+ "rf-mosaic",
  "rf-nearby",
  "rf-player",
  "rf-settings",
