@@ -2296,6 +2296,8 @@ pub struct FolderView {
     mosaic_overlay: bool,
     /// Hub unavailable or 401, shown as a muted line above the list.
     mosaic_notice: Option<crate::mosaic_hub::Notice>,
+    /// Project or class while the hub overlay lists this owner root.
+    mosaic_owner: Option<crate::mosaic_hub::MosaicOwner>,
     /// Parsing names of the items shown from a kept list that the listing now running has not found again (Msg::ShellKept).
     shell_kept: std::collections::HashSet<String>,
     /// Where each item shown from a kept list stands (`shell_items`), so the listing's fresher reading of it replaces it there.
@@ -2969,6 +2971,7 @@ impl FolderView {
             mosaic_by_name: HashMap::new(),
             mosaic_overlay: false,
             mosaic_notice: None,
+            mosaic_owner: None,
             shell_kept: std::collections::HashSet::new(),
             shell_kept_ix: HashMap::new(),
             shell_merge_wait: None,
@@ -4936,6 +4939,7 @@ impl FolderView {
             self.mosaic_by_name.clear();
             self.mosaic_overlay = false;
             self.mosaic_notice = None;
+            self.mosaic_owner = None;
             self.shell_kept.clear();
             self.shell_kept_ix.clear();
             self.shell_merge_wait = None;
@@ -6166,6 +6170,7 @@ impl FolderView {
     fn apply_mosaic_listing(&mut self, listing: crate::mosaic_hub::Listing) {
         self.mosaic_notice = listing.notice;
         self.mosaic_overlay = listing.overlay;
+        self.mosaic_owner = listing.owner;
         self.mosaic_hub = listing.meta;
         self.mosaic_groups = listing.groups;
         self.mosaic_by_name.clear();
@@ -8200,9 +8205,10 @@ impl FolderView {
             if calc { self.folder_size(path, cx).shown(on_disk, None) } else { self.folder_sizes.get(&path).and_then(|z| z.shown(on_disk, None)) }
         });
         let e = &self.entries[ei as usize];
+        let icon_e = self.mosaic_icon_entry(ei);
         let selected = self.selected.contains(&ei);
         let parent = self.parent_of(ei);
-        let cat = parent.map_or_else(|| icons::category(e), |d| self.images.update(cx, |c, cx| c.entry_category(d, e, cx)));
+        let cat = parent.map_or_else(|| icons::category(&icon_e), |d| self.images.update(cx, |c, cx| c.entry_category(d, &icon_e, cx)));
         // (hidden, a cloud file not on this PC, or cut: issue 201)
         let dim = e.is_hidden() || e.is_cloud_placeholder() || (crate::cut_marks::any() && self.path_of(ei).is_some_and(|p| crate::cut_marks::is_cut(&p)));
         // Settings → "Show thumbnails" off (or, for the List layout alone, its "in the List layout too"): the file type's icon
@@ -8230,10 +8236,10 @@ impl FolderView {
                 if real_size {
                     c.thumbnail_real(d, e, thumb_px, box_px, cx)
                 } else if thumbs_on && sound.is_none() {
-                    c.thumbnail_fit(d, e, thumb_px, box_px, cx)
+                    c.thumbnail_fit(d, &icon_e, thumb_px, box_px, cx)
                 } else {
                     // (the tile's own size: the 32 px list icon stretched over a tile was blurred, issue 253)
-                    c.icon_sized(d, e, thumb_px, cx)
+                    c.icon_sized(d, &icon_e, thumb_px, cx)
                 }
             })
         });
@@ -8257,7 +8263,7 @@ impl FolderView {
         // (an item with no folder, a phone's, has no Windows icon to wait for: ours stays, issue 5740)
         let placeholder = thumb.is_none() && parent.is_some() && cx.global::<crate::settings::Settings>().windows_placeholder_icons.applies(e.is_dir());
         let thumb = if placeholder {
-            parent.and_then(|d| self.images.update(cx, |c, cx| c.windows_icon(d, e, thumb_px, cx)))
+            parent.and_then(|d| self.images.update(cx, |c, cx| c.windows_icon(d, &icon_e, thumb_px, cx)))
         } else {
             thumb
         };
@@ -8356,7 +8362,7 @@ impl FolderView {
         let app_badge = is_thumb && style != GridStyle::List && cx.global::<crate::settings::Settings>().thumb_app_badge;
         let visual = match app_badge.then(|| self.parent_of(ei).map(|d| d.to_path_buf())).flatten() {
             Some(dir) => {
-                let ent = self.entries[ei as usize].clone();
+                let ent = icon_e.clone();
                 match self.images.update(cx, |c, cx| c.windows_icon(&dir, &ent, 32, cx)) {
                     Some(icon) => {
                         let mark = (visual_px * 0.2).max(px(16.));
@@ -8386,7 +8392,7 @@ impl FolderView {
         let sync_mark = sync_box(self.sync_icons(ei, vi, false, true, &p, cx));
         let e = &self.entries[ei as usize];
         // Settings › "Colour file names by type": the theme's colour for the name (issue 2324)
-        let name_color = crate::themes::name_colors(cx.global::<crate::settings::Settings>().file_type_colors, p.dark).and_then(|c| c.of(e));
+        let name_color = crate::themes::name_colors(cx.global::<crate::settings::Settings>().file_type_colors, p.dark).and_then(|c| c.of(&icon_e));
         let rename_input = self.renaming.as_ref().filter(|(i, _)| *i == ei).map(|(_, inp)| inp.clone());
         let renaming_here = rename_input.is_some();
         let label: AnyElement = match rename_input {
@@ -10459,11 +10465,20 @@ impl FolderView {
         is_drive_root(path).then_some(path)
     }
 
+    /// Entry shape used when asking for list or tile icons (Drive shortcuts get a type extension).
+    fn mosaic_icon_entry(&self, ei: u32) -> Entry {
+        crate::mosaic_hub::entry_for_icon(
+            &self.entries[ei as usize],
+            self.mosaic_hub.get(ei as usize).and_then(|m| m.as_ref()),
+        )
+    }
+
     /// The icon of a row of a list (Details, Columns).
     fn row_picture(&self, icons: &icons::RowIcons, ei: u32, animated_row: Option<usize>, cx: &mut Context<Self>) -> AnyElement {
+        let e = self.mosaic_icon_entry(ei);
         self.drive_root(ei)
             .and_then(|root| icons.drive(&self.images, root, cx))
-            .unwrap_or_else(|| icons.render(&self.images, self.parent_of(ei), &self.entries[ei as usize], animated_row, cx))
+            .unwrap_or_else(|| icons.render(&self.images, self.parent_of(ei), &e, animated_row, cx))
     }
 
     /// The icon the list shows for `path`, one of the selected rows, once it has come (Windows' icon of its type).
@@ -11211,7 +11226,33 @@ impl FolderView {
         }
     }
 
-    fn mosaic_banner(&self, p: &Palette) -> Option<AnyElement> {
+    fn open_mosaic_owner_page(&self) {
+        if let Some(owner) = self.mosaic_owner.as_ref().filter(|_| self.mosaic_overlay) {
+            crate::mosaic_hub::open_owner(owner);
+        }
+    }
+
+    fn mosaic_banner(&self, p: &Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if self.mosaic_overlay && self.mosaic_owner.is_some() {
+            let label = crate::t!("Mosaic'te aç");
+            return Some(
+                div()
+                    .id("mosaic-hub-open")
+                    .w_full()
+                    .px_3()
+                    .py_1()
+                    .flex()
+                    .gap_2()
+                    .text_xs()
+                    .text_color(p.text_secondary)
+                    .cursor_pointer()
+                    .child(Icon::new(L::Globe).size(icon::SM).text_color(p.text_secondary))
+                    .child(label)
+                    .child(div().text_color(p.text_tertiary).child("Ctrl+Shift+M"))
+                    .on_click(cx.listener(|this, _, _, _| this.open_mosaic_owner_page()))
+                    .into_any_element(),
+            );
+        }
         let notice = self.mosaic_notice?;
         Some(
             div()
@@ -13351,7 +13392,7 @@ impl FolderView {
                         this.drop_here(paths, cx);
                     }))
                     .children(parent_row)
-                    .children(self.mosaic_banner(p))
+                    .children(self.mosaic_banner(p, cx))
                     .child(body)
                     // (after the list, so over it: drawn before it the box was hidden behind the items' fills and pictures, issue 5551)
                     .children(self.render_marquee(p))
@@ -16842,6 +16883,7 @@ impl Render for FolderView {
             .on_action(cx.listener(|this, _: &NewFolder, window, cx| this.create_new(true, window, cx)))
             .on_action(cx.listener(|this, _: &NewTextFile, window, cx| this.create_new(false, window, cx)))
             .on_action(cx.listener(|this, _: &DownloadFromLink, window, cx| this.download_from_link(window, cx)))
+            .on_action(cx.listener(|this, _: &OpenMosaicOwner, _, _| this.open_mosaic_owner_page()))
             .on_action(cx.listener(|this, _: &CopyPath, _, cx| this.copy_path(cx)))
             .on_action(cx.listener(|this, _: &CopyPathQuoted, _, cx| this.copy_path_with(true, cx)))
             .on_action(cx.listener(|this, _: &CopyName, _, cx| this.copy_names(false, cx)))

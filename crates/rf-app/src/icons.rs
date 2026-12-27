@@ -280,7 +280,7 @@ pub const KNOWN_EXTS: &[&str] = &[
     "vhdx", "rs", "c", "h", "cpp", "hpp", "cs", "js", "jsx", "ts", "tsx", "py", "go", "java", "kt", "swift", "rb", "php", "html",
     "htm", "css", "scss", "json", "toml", "yaml", "yml", "xml", "sh", "ps1", "bat", "cmd", "lua", "sql", "vue", "svelte",
     "dart", "zig", "mjs", "cjs", "ini", "cfg", "lock", "doc", "docx", "odt", "rtf", "udf", "pages", "ppt", "pptx", "key", "odp", "xls",
-    "xlsx", "csv", "ods", "numbers", "pdf", "exe", "msi", "appx", "msix", "dll", "sys", "lnk", "url", "com", "scr", "txt", "md",
+    "xlsx", "csv", "ods", "numbers", "gdoc", "gsheet", "gslides", "pdf", "exe", "msi", "appx", "msix", "dll", "sys", "lnk", "url", "com", "scr", "txt", "md",
     "log", "nfo", "srt", "vtt",
 ];
 
@@ -302,8 +302,8 @@ pub fn category_for_ext(ext: &str) -> Category {
         | "xml" | "sh" | "ps1" | "bat" | "cmd" | "lua" | "sql" | "vue" | "svelte" | "dart" | "zig" | "jsx_"
         | "mjs" | "cjs" | "ini" | "cfg" | "lock" => Code,
         // (udf: a UYAP document, the Turkish courts' own format)
-        "doc" | "docx" | "odt" | "rtf" | "udf" | "pages" | "ppt" | "pptx" | "key" | "odp" => Document,
-        "xls" | "xlsx" | "csv" | "ods" | "numbers" => Spreadsheet,
+        "doc" | "docx" | "odt" | "rtf" | "udf" | "pages" | "ppt" | "pptx" | "key" | "odp" | "gdoc" | "gslides" => Document,
+        "xls" | "xlsx" | "csv" | "ods" | "numbers" | "gsheet" => Spreadsheet,
         "pdf" => Pdf,
         "exe" | "msi" | "appx" | "msix" | "dll" | "sys" | "lnk" | "url" | "com" | "scr" => Executable,
         "txt" | "md" | "log" | "nfo" | "srt" | "vtt" => Text,

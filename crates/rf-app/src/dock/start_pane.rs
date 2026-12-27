@@ -117,6 +117,9 @@ pub(super) fn kind_of(entry: &Entry) -> Kind {
             Target::Url { .. } => Kind::Link,
             Target::Web { .. } => Kind::Web,
             Target::RecycleBin => Kind::Folder,
+            Target::MosaicOwner { .. } => Kind::Folder,
+            Target::MosaicFile { absolute_path: Some(_), .. } => Kind::File,
+            Target::MosaicFile { .. } => Kind::Link,
             Target::Setting { .. } => Kind::Setting,
             Target::Calc { .. } => Kind::Answer,
         },
@@ -428,6 +431,17 @@ impl StartView {
                     Some(web_engine_name(cx.global::<Settings>().web_search).to_string()),
                 ),
                 Target::RecycleBin => (item.title.clone().into(), glyph(L::Trash), (!item.detail.is_empty()).then(|| item.detail.clone())),
+                Target::MosaicOwner { owner_folder: Some(path), .. } => {
+                    let picture = self.picture(format!("file:{}", path.to_string_lossy().to_lowercase()), IconSource::File(path.clone()), &item.title, pane::ICON, pal, cx);
+                    (item.title.clone().into(), picture, (!item.detail.is_empty()).then(|| item.detail.clone()))
+                }
+                Target::MosaicFile { absolute_path: Some(path), .. } => {
+                    let picture = self.picture(format!("file:{}", path.to_string_lossy().to_lowercase()), IconSource::File(path.clone()), &item.title, pane::ICON, pal, cx);
+                    (item.title.clone().into(), picture, (!item.detail.is_empty()).then(|| item.detail.clone()))
+                }
+                Target::MosaicOwner { .. } | Target::MosaicFile { .. } => {
+                    (item.title.clone().into(), glyph(L::Globe), (!item.detail.is_empty()).then(|| item.detail.clone()))
+                }
                 // (the sum under its answer: "Copy to clipboard" is the action below)
                 Target::Calc { .. } => (item.title.clone().into(), glyph(L::Copy), Some(self.query.trim().to_string())),
                 Target::Setting { .. } => (item.title.clone().into(), glyph(L::Settings), (!item.detail.is_empty()).then(|| item.detail.clone())),

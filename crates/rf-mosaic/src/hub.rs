@@ -2,6 +2,7 @@
 //!
 //! Projects and classes are cached for about a minute. A tree is kept until the
 //! caller asks to refresh, or until a refresh returns a different `generatedAt`.
+//! Search is never cached: Mosaic rebuilds hub trees for each typed query.
 //! Connect failures and HTTP 503 are [`HubError::Unavailable`]; HTTP 401 is
 //! [`HubError::Unauthorized`]. Owner matching and listing merge live in
 //! [`crate::merge`]. This module does not open SQLite.
@@ -166,6 +167,61 @@ pub struct HubTree {
     pub loose: HubLoose,
 }
 
+/// `GET /search` payload: recent or matching owners, plus Context files.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HubSearchResponse {
+    #[serde(default)]
+    pub query: String,
+    #[serde(default)]
+    pub generated_at: String,
+    #[serde(default)]
+    pub owners: Vec<HubSearchOwner>,
+    #[serde(default)]
+    pub items: Vec<HubSearchItem>,
+}
+
+/// One project or class jump from hub search.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HubSearchOwner {
+    /// `project` or `class`. Search JSON uses `type`; lists use `ownerType`.
+    #[serde(default, rename = "type", alias = "ownerType")]
+    pub owner_type: String,
+    #[serde(default, alias = "canvasCourseId")]
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub owner_folder: String,
+}
+
+/// One Context file from hub search, with the owner and group it belongs to.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HubSearchItem {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub source: String,
+    #[serde(default)]
+    pub absolute_path: Option<String>,
+    #[serde(default, alias = "webViewLink")]
+    pub open_url: Option<String>,
+    #[serde(default)]
+    pub owner_name: String,
+    #[serde(default)]
+    pub group_name: String,
+    #[serde(default, alias = "type")]
+    pub owner_type: String,
+    #[serde(default)]
+    pub owner_id: String,
+}
+
 /// HTTP client with an in-memory cache. Safe to share across listing threads.
 pub struct HubClient {
     app_url: String,
@@ -267,6 +323,35 @@ impl HubClient {
         Ok(tree)
     }
 
+    /// Context search. Empty `q` asks for recent owners only. Not cached.
+    pub fn search(&self, q: &str) -> Result<HubSearchResponse, HubError> {
+        let path = format!(
+            "/api/local-hub/search?q={}&limit=24&ownerLimit=8&kind=file",
+            encode_query(q)
+        );
+        self.get_json(&path)
+    }
+
+    /// `GET /open` with the Bearer token, then the `https` Location the hub
+    /// redirects to. A browser cannot send the token, so the caller opens this
+    /// URL rather than the hub path.
+    pub fn open_resolved_url(
+        &self,
+        owner_type: &str,
+        owner_id: &str,
+        file_id: &str,
+        source: &str,
+    ) -> Result<String, HubError> {
+        let path = format!(
+            "/api/local-hub/open?ownerType={}&ownerId={}&fileId={}&source={}",
+            encode_query(owner_type.trim()),
+            encode_query(owner_id.trim()),
+            encode_query(file_id.trim()),
+            encode_query(source.trim()),
+        );
+        self.get_redirect(&path)
+    }
+
     fn cached_list(&self, projects: bool) -> Result<Vec<HubOwner>, HubError> {
         {
             let cache = self.cache.lock();
@@ -315,10 +400,98 @@ impl HubClient {
             other => Err(HubError::Http { status: other, message: short_error_body(&body) }),
         }
     }
+
+    fn get_redirect(&self, path: &str) -> Result<String, HubError> {
+        let url = format!("{}{path}", self.app_url);
+        // ureq 3.5 treats a followed redirect as an error by default; keep the 302.
+        let agent: ureq::Agent = {
+            let mut config = ureq::Agent::config_builder()
+                .https_only(self.app_url.starts_with("https://"))
+                .timeout_connect(Some(HTTP_TIMEOUT))
+                .timeout_recv_body(Some(HTTP_TIMEOUT))
+                .http_status_as_error(false)
+                .max_redirects(0)
+                .tls_config(ureq::tls::TlsConfig::builder().root_certs(ureq::tls::RootCerts::PlatformVerifier).build());
+            if !is_loopback_url(&self.app_url) {
+                if let Some(proxy) = ureq::Proxy::try_from_env() {
+                    config = config.proxy(Some(proxy));
+                }
+            }
+            config.build().into()
+        };
+        let mut req = agent.get(&url);
+        if !self.token.is_empty() {
+            req = req.header("Authorization", format!("Bearer {}", self.token));
+        }
+        let resp = req.call().map_err(|_| HubError::Unavailable)?;
+        let status = resp.status().as_u16();
+        let location = resp
+            .headers()
+            .get("location")
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let mut body = String::new();
+        let read = resp.into_body().into_reader().take(BODY_MAX + 1).read_to_string(&mut body);
+        if read.is_err() {
+            return Err(HubError::Unavailable);
+        }
+        match status {
+            301 | 302 | 303 | 307 | 308 => {
+                let loc = location.ok_or_else(|| HubError::Decode("open redirect has no Location".into()))?;
+                Ok(resolve_location(&self.app_url, &loc))
+            }
+            200 => {
+                let trimmed = body.trim();
+                if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+                    return Ok(trimmed.to_string());
+                }
+                if let Ok(value) = serde_json::from_str::<serde_json::Value>(trimmed) {
+                    if let Some(url) = value.get("url").or_else(|| value.get("openUrl")).and_then(|v| v.as_str()) {
+                        let url = url.trim();
+                        if url.starts_with("http://") || url.starts_with("https://") {
+                            return Ok(url.to_string());
+                        }
+                    }
+                }
+                Err(HubError::Decode("open did not return a URL".into()))
+            }
+            401 => Err(HubError::Unauthorized),
+            503 => Err(HubError::Unavailable),
+            other => Err(HubError::Http { status: other, message: short_error_body(&body) }),
+        }
+    }
 }
 
 pub fn parse_tree(raw: &str) -> Result<HubTree, HubError> {
+    let raw = strip_utf8_bom(raw);
     serde_json::from_str(raw).map_err(|e| HubError::Decode(e.to_string()))
+}
+
+pub fn parse_search(raw: &str) -> Result<HubSearchResponse, HubError> {
+    serde_json::from_str(raw).map_err(|e| HubError::Decode(e.to_string()))
+}
+
+/// Browser page for a project or class when the hub sent no folder.
+pub fn owner_page_url(app_url: &str, owner_type: &str, id: &str) -> String {
+    let base = normalize_app_url(app_url);
+    let id = encode_query(id.trim());
+    if owner_type.trim() == "class" {
+        format!("{base}/school?course={id}")
+    } else {
+        format!("{base}/projects?id={id}")
+    }
+}
+
+fn resolve_location(app_url: &str, location: &str) -> String {
+    if location.starts_with("http://") || location.starts_with("https://") {
+        location.to_string()
+    } else if location.starts_with('/') {
+        format!("{}{location}", app_url.trim_end_matches('/'))
+    } else {
+        location.to_string()
+    }
 }
 
 pub fn parse_projects(raw: &str) -> Result<Vec<HubOwner>, HubError> {
@@ -329,7 +502,27 @@ pub fn parse_classes(raw: &str) -> Result<Vec<HubOwner>, HubError> {
     parse_owner_list(raw, "classes")
 }
 
+fn strip_utf8_bom(raw: &str) -> &str {
+    raw.strip_prefix('\u{feff}').unwrap_or(raw)
+}
+
+/// Mosaic classes often send both `id` and `canvasCourseId`. `HubOwner` maps the latter
+/// as a serde alias, which serde rejects when both keys are present in one object.
+fn normalize_owner_json(item: serde_json::Value) -> serde_json::Value {
+    let serde_json::Value::Object(mut obj) = item else {
+        return item;
+    };
+    let has_id = obj.get("id").and_then(|v| v.as_str()).is_some_and(|s| !s.is_empty());
+    if has_id {
+        obj.remove("canvasCourseId");
+    } else if let Some(c) = obj.remove("canvasCourseId") {
+        obj.insert("id".into(), c);
+    }
+    serde_json::Value::Object(obj)
+}
+
 fn parse_owner_list(raw: &str, key: &str) -> Result<Vec<HubOwner>, HubError> {
+    let raw = strip_utf8_bom(raw);
     let value: serde_json::Value = serde_json::from_str(raw).map_err(|e| HubError::Decode(e.to_string()))?;
     let array = if let Some(arr) = value.as_array() {
         arr.clone()
@@ -340,6 +533,7 @@ fn parse_owner_list(raw: &str, key: &str) -> Result<Vec<HubOwner>, HubError> {
     };
     let mut out = Vec::with_capacity(array.len());
     for item in array {
+        let item = normalize_owner_json(item);
         let owner: HubOwner = serde_json::from_value(item).map_err(|e| HubError::Decode(e.to_string()))?;
         if owner.id.is_empty() {
             continue;
@@ -428,6 +622,7 @@ mod tests {
     const TREE_REFRESHED: &str = include_str!("../tests/fixtures/hub_tree_refreshed.json");
     const PROJECTS: &str = include_str!("../tests/fixtures/hub_projects.json");
     const CLASSES: &str = include_str!("../tests/fixtures/hub_classes.json");
+    const SEARCH: &str = include_str!("../tests/fixtures/hub_search.json");
 
     #[test]
     fn tree_fixture_reads_groups_loose_and_drive_shortcut() {
@@ -456,6 +651,25 @@ mod tests {
         assert_eq!(tree.loose.name, "Loose items");
         assert_eq!(tree.loose.items[0].id, "a");
         assert!(!tree.loose.items[0].is_drive_shortcut);
+    }
+
+    #[test]
+    fn live_mosaic_hub_fixtures_parse() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+        let projects = std::fs::read_to_string(root.join("hub_projects_live.json")).expect("hub_projects_live.json");
+        let classes = std::fs::read_to_string(root.join("hub_classes_live.json")).expect("hub_classes_live.json");
+        let tree = std::fs::read_to_string(root.join("hub_tree_live.json")).expect("hub_tree_live.json");
+        parse_projects(&projects).expect("parse_projects live");
+        parse_classes(&classes).expect("parse_classes live");
+        parse_tree(&tree).expect("parse_tree live");
+    }
+
+    #[test]
+    fn class_list_accepts_id_and_canvas_course_id() {
+        let raw = r#"{"classes":[{"id":"34944","canvasCourseId":"34944","name":"ACC","displayName":"ACC","localFolder":"Classes/X"}]}"#;
+        let classes = parse_classes(raw).unwrap();
+        assert_eq!(classes.len(), 1);
+        assert_eq!(classes[0].id, "34944");
     }
 
     #[test]
@@ -571,6 +785,74 @@ mod tests {
         let again = client.resolve_owner(alpha, root).unwrap().unwrap();
         assert_eq!(again.owner_id, "p-alpha");
         assert_eq!(mock.hits("/api/local-hub/projects"), 1);
+    }
+
+    #[test]
+    fn search_fixture_reads_owners_and_context_files() {
+        let found = parse_search(SEARCH).unwrap();
+        assert_eq!(found.query, "syllabus");
+        assert_eq!(found.owners.len(), 1);
+        assert_eq!(found.owners[0].owner_type, "project");
+        assert_eq!(found.owners[0].id, "p-demo");
+        assert_eq!(found.owners[0].name, "Hub Demo");
+        assert_eq!(found.items.len(), 2);
+        assert_eq!(found.items[0].name, "Syllabus");
+        assert_eq!(found.items[0].open_url.as_deref(), Some("https://docs.google.com/document/d/doc1"));
+        assert!(found.items[0].absolute_path.is_none());
+        assert_eq!(found.items[0].owner_name, "Hub Demo");
+        assert_eq!(found.items[0].group_name, "Week 1");
+        assert_eq!(found.items[1].absolute_path.as_deref(), Some(r"C:\Users\me\Documents\Mosaic\Projects\Hub Demo\notes.md"));
+        assert!(found.items[1].open_url.is_none());
+    }
+
+    #[test]
+    fn search_is_not_cached_and_sends_launcher_params() {
+        let mock = MockHub::start();
+        mock.set_route("/api/local-hub/search", 200, SEARCH);
+        let client = HubClient::new(mock.url(), "hub-token");
+        let first = client.search("syllabus notes").unwrap();
+        let second = client.search("syllabus notes").unwrap();
+        assert_eq!(first, second);
+        assert_eq!(mock.hits("/api/local-hub/search"), 2);
+        assert_eq!(mock.last_auth().as_deref(), Some("Bearer hub-token"));
+        let path = mock.last_path();
+        assert!(path.contains("q=syllabus%20notes"), "{path}");
+        assert!(path.contains("limit=24"), "{path}");
+        assert!(path.contains("ownerLimit=8"), "{path}");
+        assert!(path.contains("kind=file"), "{path}");
+        let empty = client.search("").unwrap();
+        assert_eq!(empty.owners[0].id, "p-demo");
+        assert!(mock.last_path().contains("q="));
+    }
+
+    #[test]
+    fn search_unauthorized_and_unavailable() {
+        let mock = MockHub::start();
+        mock.set_route("/api/local-hub/search", 401, r#"{"error":"Unauthorized"}"#);
+        let client = HubClient::new(mock.url(), "wrong");
+        assert_eq!(client.search("syllabus"), Err(HubError::Unauthorized));
+        mock.set_route("/api/local-hub/search", 503, r#"{"error":"Local files are only available in laptop offline mode"}"#);
+        assert_eq!(client.search("syllabus"), Err(HubError::Unavailable));
+    }
+
+    #[test]
+    fn open_follows_location_with_the_bearer_token() {
+        let mock = MockHub::start();
+        mock.set_route("/api/local-hub/open", 302, "https://docs.google.com/document/d/doc1");
+        let client = HubClient::new(mock.url(), "hub-token");
+        let url = client.open_resolved_url("project", "p-demo", "doc1", "drive").unwrap();
+        assert_eq!(url, "https://docs.google.com/document/d/doc1");
+        assert_eq!(mock.last_auth().as_deref(), Some("Bearer hub-token"));
+        let path = mock.last_path();
+        assert!(path.contains("ownerType=project"), "{path}");
+        assert!(path.contains("fileId=doc1"), "{path}");
+        assert!(path.contains("source=drive"), "{path}");
+    }
+
+    #[test]
+    fn owner_page_urls_match_mosaic_routes() {
+        assert_eq!(owner_page_url("http://localhost:3000/", "project", "p-demo"), "http://localhost:3000/projects?id=p-demo");
+        assert_eq!(owner_page_url("http://localhost:3000", "class", "101"), "http://localhost:3000/school?course=101");
     }
 
     struct MockHub {
@@ -689,14 +971,21 @@ mod tests {
             .unwrap_or((404, r#"{"error":"not found"}"#.into()));
         let reason = match status {
             200 => "OK",
+            302 => "Found",
             401 => "Unauthorized",
             503 => "Service Unavailable",
             _ => "Error",
         };
-        let resp = format!(
-            "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-            body.len()
-        );
+        let resp = if status == 302 {
+            format!(
+                "HTTP/1.1 {status} {reason}\r\nLocation: {body}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            )
+        } else {
+            format!(
+                "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+        };
         let _ = stream.write_all(resp.as_bytes());
     }
 }

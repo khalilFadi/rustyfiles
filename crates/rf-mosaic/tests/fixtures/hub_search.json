@@ -1,0 +1,34 @@
+{
+  "query": "syllabus",
+  "generatedAt": "2026-12-26T12:00:00.000Z",
+  "owners": [
+    {
+      "type": "project",
+      "id": "p-demo",
+      "name": "Hub Demo",
+      "ownerFolder": "C:\\Users\\me\\Documents\\Mosaic\\Projects\\Hub Demo"
+    }
+  ],
+  "items": [
+    {
+      "id": "doc1",
+      "name": "Syllabus",
+      "source": "drive",
+      "absolutePath": null,
+      "openUrl": "https://docs.google.com/document/d/doc1",
+      "ownerName": "Hub Demo",
+      "groupName": "Week 1",
+      "ownerType": "project",
+      "ownerId": "p-demo"
+    },
+    {
+      "id": "f-notes",
+      "name": "notes.md",
+      "source": "local",
+      "absolutePath": "C:\\Users\\me\\Documents\\Mosaic\\Projects\\Hub Demo\\notes.md",
+      "openUrl": null,
+      "ownerName": "Hub Demo",
+      "groupName": "Week 1"
+    }
+  ]
+}

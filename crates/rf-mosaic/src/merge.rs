@@ -29,6 +29,66 @@ pub struct HubRowMeta {
     pub hub_id: String,
     pub source: String,
     pub is_drive_shortcut: bool,
+    /// Drive MIME type from the hub tree (`mimeType`), for list icons on diskless shortcuts.
+    pub mime_type: Option<String>,
+}
+
+/// File extension to ask Windows or the icon pack for a Drive-only hub row.
+/// Google Drive for desktop registers `.gdoc`, `.gsheet`, and `.gslides`; the open URL
+/// is a fallback when Mosaic sends no `mimeType`.
+pub fn drive_list_icon_ext(mime_type: Option<&str>, open_url: Option<&str>) -> Option<&'static str> {
+    if let Some(mime) = mime_type.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(ext) = ext_from_mime(mime) {
+            return Some(ext);
+        }
+    }
+    open_url.and_then(|url| ext_from_open_url(url.trim()))
+}
+
+fn ext_from_mime(mime: &str) -> Option<&'static str> {
+    let base = mime.split(';').next().unwrap_or(mime).trim().to_ascii_lowercase();
+    match base.as_str() {
+        "application/vnd.google-apps.document" => Some("gdoc"),
+        "application/vnd.google-apps.spreadsheet" => Some("gsheet"),
+        "application/vnd.google-apps.presentation" => Some("gslides"),
+        "application/vnd.google-apps.form" => Some("gform"),
+        "application/vnd.google-apps.drawing" => Some("gdraw"),
+        "application/vnd.google-apps.map" => Some("gmap"),
+        "application/vnd.google-apps.site" => Some("gsite"),
+        "application/vnd.google-apps.script" => Some("json"),
+        "application/pdf" => Some("pdf"),
+        "text/plain" => Some("txt"),
+        "text/markdown" => Some("md"),
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document" => Some("docx"),
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" => Some("xlsx"),
+        "application/vnd.openxmlformats-officedocument.presentationml.presentation" => Some("pptx"),
+        "application/msword" => Some("doc"),
+        "application/vnd.ms-excel" => Some("xls"),
+        "application/vnd.ms-powerpoint" => Some("ppt"),
+        _ => None,
+    }
+}
+
+fn ext_from_open_url(url: &str) -> Option<&'static str> {
+    if url.is_empty() {
+        return None;
+    }
+    let lower = url.to_ascii_lowercase();
+    if lower.contains("docs.google.com/document/") {
+        Some("gdoc")
+    } else if lower.contains("docs.google.com/spreadsheets/") {
+        Some("gsheet")
+    } else if lower.contains("docs.google.com/presentation/") {
+        Some("gslides")
+    } else if lower.contains("docs.google.com/forms/") {
+        Some("gform")
+    } else if lower.contains("docs.google.com/drawings/") {
+        Some("gdraw")
+    } else if lower.contains("docs.google.com/sites/") {
+        Some("gsite")
+    } else {
+        None
+    }
 }
 
 /// One header or item after a hub tree is merged with a disk listing.
@@ -297,6 +357,7 @@ fn row_meta(item: &HubTreeItem) -> HubRowMeta {
         hub_id: item.id.clone(),
         source: item.source.clone(),
         is_drive_shortcut: item.is_drive_shortcut || item.source.eq_ignore_ascii_case("drive"),
+        mime_type: item.mime_type.clone().filter(|s| !s.trim().is_empty()),
     }
 }
 
@@ -638,7 +699,25 @@ mod tests {
         assert_eq!(meta[0].as_ref().unwrap().hub_id, "f-notes");
         assert!(meta[1].as_ref().unwrap().is_drive_shortcut);
         assert_eq!(meta[1].as_ref().unwrap().open_url.as_deref(), Some("https://docs.google.com/spreadsheets/d/sheet-1"));
+        assert_eq!(
+            meta[1].as_ref().unwrap().mime_type.as_deref(),
+            Some("application/vnd.google-apps.spreadsheet")
+        );
         assert!(meta[3].is_none());
+    }
+
+    #[test]
+    fn drive_list_icon_ext_prefers_mime_and_falls_back_to_open_url() {
+        assert_eq!(
+            drive_list_icon_ext(Some("application/vnd.google-apps.document"), None),
+            Some("gdoc")
+        );
+        assert_eq!(
+            drive_list_icon_ext(None, Some("https://docs.google.com/spreadsheets/d/x")),
+            Some("gsheet")
+        );
+        assert_eq!(drive_list_icon_ext(Some("application/pdf"), None), Some("pdf"));
+        assert_eq!(drive_list_icon_ext(None, Some("https://example.com/page")), None);
     }
 
     #[test]

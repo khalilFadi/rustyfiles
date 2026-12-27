@@ -1116,7 +1116,39 @@ impl StartView {
             super::panel_parts::open_now("start: a file or folder could not be opened", move || rf_win::openrules::open(&path));
         });
     }
+}
 
+fn mosaic_local_path(target: &Target) -> Option<PathBuf> {
+    match target {
+        Target::MosaicOwner { owner_folder: Some(path), .. } => Some(path.clone()),
+        Target::MosaicFile { absolute_path: Some(path), .. } => Some(path.clone()),
+        _ => None,
+    }
+}
+
+/// A remembered Mosaic hub row from HyperSearch recents. Start itself does not run `m` search.
+fn activate_dock_mosaic(target: &Target) {
+    match quick_search::mosaic_open(target, &crate::mosaic_hub::hub_app_url()) {
+        Some(quick_search::MosaicOpen::Folder(path)) => {
+            StartView::let_it_come_forward();
+            super::actions::run_rustyfiles(vec![path.display().to_string()]);
+        }
+        Some(quick_search::MosaicOpen::File(path)) => StartView::open_in_shell(path),
+        Some(quick_search::MosaicOpen::Url(url)) => StartView::open_in_shell(PathBuf::from(url)),
+        Some(quick_search::MosaicOpen::Resolve { owner_type, owner_id, file_id, source }) => {
+            StartView::let_it_come_forward();
+            std::thread::spawn(move || {
+                let Some(client) = crate::mosaic_hub::hub_client_if_configured() else { return };
+                if let Ok(url) = client.open_resolved_url(&owner_type, &owner_id, &file_id, &source) {
+                    let _ = rf_win::shell::open(std::path::Path::new(&url));
+                }
+            });
+        }
+        None => {}
+    }
+}
+
+impl StartView {
     fn toggle_pin(&mut self, app: &AppEntry, cx: &mut Context<Self>) {
         // (before the file has been read, a write would replace a list that is still to be loaded)
         if !self.live() || !self.pins_loaded {
@@ -1341,6 +1373,16 @@ impl StartView {
                     (Target::RecycleBin, _) => {
                         Self::let_it_come_forward();
                         super::actions::run_rustyfiles(vec!["shell:RecycleBinFolder".to_string()]);
+                        self.finish(cx);
+                    }
+                    (target @ (Target::MosaicOwner { .. } | Target::MosaicFile { .. }), how) => {
+                        if how == How::ShowInFolder {
+                            if let Some(path) = mosaic_local_path(target) {
+                                self.show_app_location(path, cx);
+                                return;
+                            }
+                        }
+                        activate_dock_mosaic(target);
                         self.finish(cx);
                     }
                 }
@@ -2028,6 +2070,13 @@ impl StartView {
                         Target::Setting { .. } => Icon::new(L::Settings).size(icon::XL).text_color(secondary).into_any_element(),
                         Target::Calc { .. } => Icon::new(L::Copy).size(icon::XL).text_color(secondary).into_any_element(),
                         Target::RecycleBin => Icon::new(L::Trash).size(icon::XL).text_color(secondary).into_any_element(),
+                        Target::MosaicOwner { owner_folder: Some(path), .. } => {
+                            self.picture(format!("file:{}", path.to_string_lossy().to_lowercase()), IconSource::File(path.clone()), &item.title, 28.0, pal, cx)
+                        }
+                        Target::MosaicFile { absolute_path: Some(path), .. } => {
+                            self.picture(format!("file:{}", path.to_string_lossy().to_lowercase()), IconSource::File(path.clone()), &item.title, 28.0, pal, cx)
+                        }
+                        Target::MosaicOwner { .. } | Target::MosaicFile { .. } => Icon::new(L::Globe).size(icon::XL).text_color(secondary).into_any_element(),
                     };
                     (title, item.detail.clone(), icon)
                 }

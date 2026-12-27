@@ -123,6 +123,7 @@ fn commands() -> Vec<Cmd> {
         cmd!("Klasörü diğer panelde göster", "", L::Columns2, ShowInOtherPane),
         cmd!("Önizleme paneli", "Alt+P", L::PanelRight, TogglePreview),
         cmd!("Kenar çubuğu", "Ctrl+B", L::PanelLeft, ToggleSidebar),
+        cmd!("Mosaic'te aç", "Ctrl+Shift+M", L::Globe, OpenMosaicOwner),
         cmd!("Terminalde aç", "Ctrl+Shift+`", L::SquareTerminal, OpenTerminal),
         cmd!("Terminalde yönetici olarak aç", "", L::ShieldCheck, OpenTerminalAdmin),
         cmd!("Düzenleyicide aç", "", L::Code, OpenInIde),

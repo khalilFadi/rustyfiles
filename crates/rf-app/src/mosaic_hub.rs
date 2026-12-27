@@ -16,6 +16,13 @@ use rf_mosaic::MosaicConfig;
 /// Hub fields kept beside each listed entry, same length as `entries`.
 pub(crate) type MosaicHubMeta = HubRowMeta;
 
+/// Project or class whose owner-root listing is on screen. Used to open Mosaic in the browser.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct MosaicOwner {
+    pub owner_type: String,
+    pub owner_id: String,
+}
+
 /// What a project or class root listing should show after the hub is asked.
 #[derive(Clone, Debug)]
 pub(crate) struct Listing {
@@ -26,6 +33,8 @@ pub(crate) struct Listing {
     pub notice: Option<Notice>,
     /// True when the hub tree was merged. False keeps the disk listing.
     pub overlay: bool,
+    /// Set when [`Self::overlay`] merged a hub tree at the owner root.
+    pub owner: Option<MosaicOwner>,
 }
 
 /// Status line for a hub listing that could not be used.
@@ -76,6 +85,27 @@ pub(crate) fn remember(config: &MosaicConfig) {
 /// Listing settings for the folder worker. Off unless the hub switch is on.
 pub(crate) fn listing_on() -> bool {
     SNAP.lock().enabled
+}
+
+/// Hub client when a Bearer token is set (settings or `MOSAIC_LOCAL_API_TOKEN`).
+/// HyperSearch `m` mode uses this even when folder listing is off.
+pub(crate) fn hub_client_if_configured() -> Option<Arc<HubClient>> {
+    let snap = SNAP.lock().clone();
+    if resolved_token(&snap.token).is_empty() {
+        return None;
+    }
+    Some(client_for(&snap))
+}
+
+/// Mosaic app URL from settings, env, or the localhost default.
+pub(crate) fn hub_app_url() -> String {
+    let snap = SNAP.lock().clone();
+    let url = resolved_url(&snap.app_url);
+    if url.trim().is_empty() {
+        rf_mosaic::hub::DEFAULT_APP_URL.to_string()
+    } else {
+        url.trim().trim_end_matches('/').to_string()
+    }
 }
 
 /// True when `path` sits under `Projects/…` or `Classes/…` and the hub listing is on.
@@ -143,7 +173,11 @@ fn merged(path: &Path, disk: &[Entry], tree: &rf_mosaic::hub::HubTree) -> Listin
             }
         }
     }
-    Listing { entries, meta, groups, notice: None, overlay: true }
+    let owner = (!tree.owner_id.is_empty()).then(|| MosaicOwner {
+        owner_type: tree.owner_type.clone(),
+        owner_id: tree.owner_id.clone(),
+    });
+    Listing { entries, meta, groups, notice: None, overlay: true, owner }
 }
 
 fn fallback(disk: &[Entry], notice: Notice) -> Listing {
@@ -153,6 +187,7 @@ fn fallback(disk: &[Entry], notice: Notice) -> Listing {
         groups: vec![None; disk.len()],
         notice: Some(notice),
         overlay: false,
+        owner: None,
     }
 }
 
@@ -193,6 +228,27 @@ fn resolved_token(configured: &str) -> String {
     std::env::var("MOSAIC_LOCAL_API_TOKEN").unwrap_or_default().trim().to_string()
 }
 
+/// Clone of `e` with a Drive shortcut's type extension for icon lookup only (name shown stays `e`).
+pub(crate) fn entry_for_icon(e: &Entry, meta: Option<&MosaicHubMeta>) -> Entry {
+    let Some(meta) = meta.filter(|m| m.is_drive_shortcut) else {
+        return e.clone();
+    };
+    let Some(ext) = merge::drive_list_icon_ext(meta.mime_type.as_deref(), meta.open_url.as_deref()) else {
+        return e.clone();
+    };
+    if !e.ext.is_empty() {
+        return e.clone();
+    }
+    let mut name = e.name.to_string();
+    name.push('.');
+    name.push_str(ext);
+    let mut icon = Entry::new(&name, e.kind, e.size, e.modified_ms, e.created_ms, e.attrs);
+    icon.link = e.link;
+    icon.label = e.label.clone();
+    icon.cloud = e.cloud;
+    icon
+}
+
 /// Drive-only rows have no file on disk: `path_of` must not invent `folder/name`.
 pub(crate) fn drive_only(meta: Option<&MosaicHubMeta>, folder: Option<&Path>, name: &str) -> bool {
     let Some(meta) = meta else { return false };
@@ -208,6 +264,12 @@ pub(crate) fn open_url(url: String) {
     std::thread::spawn(move || {
         let _ = rf_win::shell::open(Path::new(&url));
     });
+}
+
+/// The Mosaic web app page for a project or class (settings' app URL + owner type and id).
+pub(crate) fn open_owner(owner: &MosaicOwner) {
+    let url = rf_mosaic::hub::owner_page_url(&hub_app_url(), &owner.owner_type, &owner.owner_id);
+    open_url(url);
 }
 
 /// Activation for a hub row. `None` means the caller should open the disk path as usual.
@@ -270,7 +332,29 @@ mod tests {
         assert_eq!(listing.meta[1].as_ref().unwrap().open_url.as_deref(), Some("https://docs.google.com/spreadsheets/d/sheet-1"));
         assert!(listing.entries[1].link);
         assert!(listing.meta[3].is_none());
+        assert_eq!(
+            listing.owner.as_ref(),
+            Some(&MosaicOwner { owner_type: "project".into(), owner_id: "p-alpha".into() })
+        );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn entry_for_icon_adds_a_drive_shortcut_extension() {
+        let row = Entry::new("Budget", EntryKind::File, 0, 0, 0, 0);
+        let meta = MosaicHubMeta {
+            open_url: Some("https://docs.google.com/spreadsheets/d/sheet-1".into()),
+            hub_id: "drv-sheet".into(),
+            source: "drive".into(),
+            is_drive_shortcut: true,
+            mime_type: None,
+        };
+        let icon = entry_for_icon(&row, Some(&meta));
+        assert_eq!(&*icon.ext, "gsheet");
+        assert_eq!(&*icon.name, "Budget.gsheet");
+        let same = entry_for_icon(&row, None);
+        assert_eq!(&*same.name, &*row.name);
+        assert_eq!(&*same.ext, &*row.ext);
     }
 
     #[test]
@@ -281,6 +365,7 @@ mod tests {
             hub_id: "drv-sheet".into(),
             source: "drive".into(),
             is_drive_shortcut: true,
+            mime_type: Some("application/vnd.google-apps.spreadsheet".into()),
         };
         assert!(drive_only(Some(&meta), Some(&dir), "Budget"));
         fs::write(dir.join("Budget"), b"x").unwrap();
@@ -289,7 +374,7 @@ mod tests {
             activate(Some(&meta), None, false),
             Some(Activate::Url("https://docs.google.com/spreadsheets/d/sheet-1".into()))
         );
-        let local = MosaicHubMeta { open_url: None, hub_id: "f".into(), source: "local".into(), is_drive_shortcut: false };
+        let local = MosaicHubMeta { open_url: None, hub_id: "f".into(), source: "local".into(), is_drive_shortcut: false, mime_type: None };
         assert_eq!(activate(Some(&local), Some(Path::new("/tmp/notes.md")), false), Some(Activate::File("/tmp/notes.md".into())));
         assert_eq!(activate(None, Some(Path::new("/tmp/notes.md")), false), None);
         let _ = fs::remove_dir_all(&dir);

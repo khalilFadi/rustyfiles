@@ -2875,7 +2875,7 @@ fn quick_search_cards(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement
             Some(if s.mosaic_local_api_token.is_empty() {
                 t!("Boş bırakılırsa MOSAIC_LOCAL_API_TOKEN kullanılır. Belirteç, yerel hub'ın 401 yanıtında ayarlarda kontrol edilir.")
             } else {
-                t!("Kayıtlı")
+                t!("HyperSearch'te m yazıp Mosaic Context'te arayın. Belirteç gerekir; klasör listesi anahtarı gerekmez.")
             }),
             h_flex()
                 .gap_2()
@@ -7798,7 +7798,7 @@ fn shortcut_group(action: &str) -> Option<usize> {
         | "DeleteItems" | "DeletePermanently" | "RenameItem" | "DuplicateItems" | "Undo" | "CopyPath" | "CopyName" | "CopyNameWithoutExtension"
         | "OpenWith" | "Properties" | "AddToShelf" | "RotateRight" | "RotateLeft" | "Redo" | "CopyPathQuoted" | "OpenInDirectLook" => 6,
         "OpenTerminal" | "OpenTerminalAdmin" | "OpenInIde" | "EditFiles" | "OrganizeFolder" | "MapNetworkDrive" | "DisconnectNetworkDrive"
-        | "RestartApp" => 7,
+        | "OpenMosaicOwner" | "RestartApp" => 7,
         _ => return None,
     })
 }

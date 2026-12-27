@@ -49,6 +49,22 @@ fn commands(target: &Target, recent: bool) -> Vec<Command> {
             rows.extend([Properties, More]);
         }
         Target::Url { .. } | Target::Web { .. } => rows.push(CopyLink),
+        Target::MosaicOwner { owner_folder, .. } => {
+            if owner_folder.as_ref().is_some_and(|p| p.parent().is_some()) {
+                rows.push(Location);
+                rows.push(CopyPath);
+            }
+        }
+        Target::MosaicFile { absolute_path, open_url, .. } => {
+            if absolute_path.as_ref().is_some_and(|p| p.parent().is_some()) {
+                rows.push(Location);
+                rows.push(Preview);
+                rows.push(Copy);
+                rows.push(CopyPath);
+            } else if open_url.as_ref().is_some_and(|u| !u.trim().is_empty()) {
+                rows.push(CopyLink);
+            }
+        }
         Target::App { .. } | Target::Setting { .. } | Target::Calc { .. } | Target::RecycleBin => {}
     }
     if recent {
@@ -63,7 +79,9 @@ fn face(action: Command, target: &Target) -> (&'static str, L, &'static str) {
         Open => match target {
             Target::Calc { .. } => (t!("Panoya kopyala"), L::Copy, "Enter"),
             Target::Web { .. } => (t!("Webde ara"), L::Search, "Enter"),
-            Target::Url { .. } => (t!("Tarayıcıda aç"), L::Globe, "Enter"),
+            Target::Url { .. } | Target::MosaicFile { absolute_path: None, open_url: Some(_), .. } | Target::MosaicOwner { owner_folder: None, .. } => {
+                (t!("Tarayıcıda aç"), L::Globe, "Enter")
+            }
             _ => (t!("Aç"), L::SquareArrowOutUpRight, "Enter"),
         },
         Location => (t!("Dosya konumunu aç"), L::FolderOpen, "Ctrl+Enter"),
@@ -165,7 +183,10 @@ impl QuickSearch {
                 let url = web_url(cx.global::<Settings>().web_search, query);
                 cx.write_to_clipboard(ClipboardItem::new_string(url));
             }
+            (CopyLink, Target::MosaicFile { open_url: Some(url), .. }) => cx.write_to_clipboard(ClipboardItem::new_string(url.clone())),
             (CopyPath, Target::Path { path, .. }) => cx.write_to_clipboard(ClipboardItem::new_string(path.display().to_string())),
+            (CopyPath, Target::MosaicFile { absolute_path: Some(path), .. }) => cx.write_to_clipboard(ClipboardItem::new_string(path.display().to_string())),
+            (CopyPath, Target::MosaicOwner { owner_folder: Some(path), .. }) => cx.write_to_clipboard(ClipboardItem::new_string(path.display().to_string())),
             (Terminal, Target::Path { path, dir: true }) => crate::ctx_menu::open_terminal(path.clone()),
             (Admin, Target::Path { path, dir: false }) => {
                 let p = path.clone();
@@ -178,6 +199,16 @@ impl QuickSearch {
                 });
             }
             (Copy, Target::Path { path, .. }) => {
+                let p = path.clone();
+                let guard = LaunchGuard::new();
+                rf_win::sta::run_clipboard(move |owner| {
+                    let _guard = guard;
+                    if let Err(e) = rf_win::clipboard::set_files(owner, &[p], rf_win::fileops::Transfer::Copy) {
+                        log::warn!("quick search: copy: {e:#}");
+                    }
+                });
+            }
+            (Copy, Target::MosaicFile { absolute_path: Some(path), .. }) => {
                 let p = path.clone();
                 let guard = LaunchGuard::new();
                 rf_win::sta::run_clipboard(move |owner| {

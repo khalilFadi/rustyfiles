@@ -927,6 +927,19 @@ pub enum Target {
     /// The Recycle Bin (issue 3208): none of the search's sources stands for it, so it is offered
     /// by its own name and opens in rustyfiles.
     RecycleBin,
+    /// A Mosaic project or class from hub search (`m` mode).
+    #[serde(rename = "mosaic-owner")]
+    MosaicOwner { owner_type: String, id: String, owner_folder: Option<PathBuf> },
+    /// A Mosaic Context file from hub search (`m` mode). Drive rows have no local path.
+    #[serde(rename = "mosaic-file")]
+    MosaicFile {
+        owner_type: String,
+        owner_id: String,
+        file_id: String,
+        source: String,
+        absolute_path: Option<PathBuf>,
+        open_url: Option<String>,
+    },
 }
 
 impl Target {
@@ -939,6 +952,10 @@ impl Target {
             Target::Setting { launch, name } => format!("setting:{launch}:{}", name.to_lowercase()),
             Target::Calc { result } => format!("calc:{result}"),
             Target::RecycleBin => "recycle-bin".to_string(),
+            Target::MosaicOwner { owner_type, id, .. } => format!("mosaic-owner:{owner_type}:{id}"),
+            Target::MosaicFile { owner_type, owner_id, file_id, source, .. } => {
+                format!("mosaic-file:{owner_type}:{owner_id}:{file_id}:{source}")
+            }
         }
     }
 }
@@ -957,6 +974,10 @@ pub enum Section {
     Files,
     Bookmarks,
     Web,
+    /// Mosaic projects and classes (`m` in HyperSearch).
+    MosaicOwners,
+    /// Mosaic Context files (`m` in HyperSearch).
+    MosaicContext,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -977,6 +998,8 @@ pub struct Found {
     pub index_building: bool,
     /// No file index (turned off in Settings): no files at all.
     pub index_off: bool,
+    /// Footnote when Mosaic hub search could not run (missing token, 401, 503).
+    pub hub_message: Option<String>,
 }
 
 pub(crate) fn web_url(engine: WebSearch, q: &str) -> String {
@@ -1129,14 +1152,154 @@ fn near_paths(query: &str) -> Vec<Item> {
     near.into_iter().map(|(file, _, path)| path_item(path, !file)).collect()
 }
 
+/// `m`, `m `, or `m ` plus text. `msyllabus` is not Mosaic mode.
+pub(crate) fn mosaic_query(raw: &str) -> Option<&str> {
+    let rest = raw.strip_prefix('m')?;
+    if rest.is_empty() || rest.starts_with(' ') {
+        Some(rest.trim())
+    } else {
+        None
+    }
+}
+
+fn mosaic_found(items: Vec<Item>, hub_message: Option<String>) -> Found {
+    Found { items, index_building: false, index_off: false, hub_message }
+}
+
+fn mosaic_file_detail(owner: &str, group: &str) -> String {
+    match (owner.trim(), group.trim()) {
+        ("", "") => String::new(),
+        (owner, "") => owner.to_string(),
+        ("", group) => group.to_string(),
+        (owner, group) => format!("{owner} · {group}"),
+    }
+}
+
+fn mosaic_items(found: &rf_mosaic::hub::HubSearchResponse) -> Vec<Item> {
+    let mut items = Vec::new();
+    let n_owners = found.owners.len() as i32;
+    for (ix, owner) in found.owners.iter().enumerate() {
+        if owner.id.trim().is_empty() {
+            continue;
+        }
+        let folder = owner.owner_folder.trim();
+        let owner_folder = (!folder.is_empty()).then(|| PathBuf::from(folder));
+        let detail = if let Some(path) = owner_folder.as_ref() {
+            path.display().to_string()
+        } else if owner.owner_type == "class" {
+            t!("Sınıf").to_string()
+        } else {
+            t!("Proje").to_string()
+        };
+        items.push(Item {
+            target: Target::MosaicOwner {
+                owner_type: if owner.owner_type.trim().is_empty() { "project".into() } else { owner.owner_type.clone() },
+                id: owner.id.clone(),
+                owner_folder,
+            },
+            title: owner.name.clone(),
+            detail,
+            section: Section::MosaicOwners,
+            score: n_owners - ix as i32,
+            mosaic_break: None,
+        });
+    }
+    let n_files = found.items.len() as i32;
+    for (ix, file) in found.items.iter().enumerate() {
+        if file.name.trim().is_empty() {
+            continue;
+        }
+        let path = file.absolute_path.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(PathBuf::from);
+        let open_url = file.open_url.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+        if path.is_none() && open_url.is_none() && file.id.trim().is_empty() {
+            continue;
+        }
+        items.push(Item {
+            target: Target::MosaicFile {
+                owner_type: file.owner_type.clone(),
+                owner_id: file.owner_id.clone(),
+                file_id: file.id.clone(),
+                source: file.source.clone(),
+                absolute_path: path,
+                open_url,
+            },
+            title: file.name.clone(),
+            detail: mosaic_file_detail(&file.owner_name, &file.group_name),
+            section: Section::MosaicContext,
+            score: n_files - ix as i32,
+            mosaic_break: None,
+        });
+    }
+    items
+}
+
+/// Mosaic-only HyperSearch (`m` prefix). Does not search apps, the file index, or trees.
+fn search_mosaic(hub_q: &str) -> Found {
+    let Some(client) = crate::mosaic_hub::hub_client_if_configured() else {
+        return mosaic_found(Vec::new(), Some(t!("Mosaic yerel API belirtecini Ayarlar'da yazın.").to_string()));
+    };
+    match client.search(hub_q) {
+        Ok(found) => mosaic_found(mosaic_items(&found), None),
+        Err(rf_mosaic::hub::HubError::Unauthorized) => {
+            mosaic_found(Vec::new(), Some(t!("Mosaic hub belirteci reddedildi. Ayarlar'daki yerel API belirtecini kontrol edin.").to_string()))
+        }
+        Err(_) => mosaic_found(Vec::new(), Some(t!("Mosaic hub kullanılamıyor.").to_string())),
+    }
+}
+
+/// How a Mosaic search row should open.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum MosaicOpen {
+    Folder(PathBuf),
+    File(PathBuf),
+    Url(String),
+    Resolve { owner_type: String, owner_id: String, file_id: String, source: String },
+}
+
+pub(crate) fn mosaic_open(target: &Target, app_url: &str) -> Option<MosaicOpen> {
+    match target {
+        Target::MosaicOwner { owner_type, id, owner_folder } => {
+            if let Some(path) = owner_folder.as_ref().filter(|p| !p.as_os_str().is_empty()) {
+                Some(MosaicOpen::Folder(path.clone()))
+            } else {
+                Some(MosaicOpen::Url(rf_mosaic::hub::owner_page_url(app_url, owner_type, id)))
+            }
+        }
+        Target::MosaicFile { owner_type, owner_id, file_id, source, absolute_path, open_url } => {
+            if let Some(path) = absolute_path.as_ref().filter(|p| !p.as_os_str().is_empty()) {
+                if path.is_dir() {
+                    Some(MosaicOpen::Folder(path.clone()))
+                } else {
+                    Some(MosaicOpen::File(path.clone()))
+                }
+            } else if let Some(url) = open_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(MosaicOpen::Url(url.to_string()))
+            } else if !file_id.trim().is_empty() {
+                Some(MosaicOpen::Resolve {
+                    owner_type: owner_type.clone(),
+                    owner_id: owner_id.clone(),
+                    file_id: file_id.clone(),
+                    source: source.clone(),
+                })
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
 /// Searches every source for `query` (blocks: run off the UI thread).
 fn search(query: &str, engine: WebSearch, with_bookmarks: bool, index_on: bool, show_recent: bool, mosaic_labels: bool) -> Found {
+    if let Some(hub_q) = mosaic_query(query) {
+        return search_mosaic(hub_q);
+    }
     if let Some(url) = direct_web_url(query) {
         let item = Item { title: url.clone(), detail: t!("Tarayıcıda aç").to_string(), target: Target::Url { url }, section: Section::Web, score: 0, mosaic_break: None };
-        return Found { items: vec![item], index_building: false, index_off: false };
+        return Found { items: vec![item], index_building: false, index_off: false, hub_message: None };
     }
     if let Some(item) = direct_file_path(query) {
-        return Found { items: vec![item], index_building: false, index_off: false };
+        return Found { items: vec![item], index_building: false, index_off: false, hub_message: None };
     }
     let near = near_paths(query);
     if !near.is_empty() {
@@ -1154,7 +1317,7 @@ fn search(query: &str, engine: WebSearch, with_bookmarks: bool, index_on: bool, 
         } else {
             Vec::new()
         };
-        return Found { items, index_building: false, index_off: false };
+        return Found { items, index_building: false, index_off: false, hub_message: None };
     }
     let local = search_local(query, engine, with_bookmarks);
     let mut files = search_files(query, index_on);
@@ -1167,7 +1330,7 @@ fn search(query: &str, engine: WebSearch, with_bookmarks: bool, index_on: bool, 
     if let Some(result) = answer {
         items.insert(0, calc_item(result));
     }
-    Found { items, index_building: files.index_building, index_off: files.index_off }
+    Found { items, index_building: files.index_building, index_off: files.index_off, hub_message: None }
 }
 
 /// The row of a typed calculation's answer.
@@ -1700,6 +1863,7 @@ pub struct QuickSearch {
     items: Vec<Item>,
     index_building: bool,
     index_off: bool,
+    hub_message: Option<String>,
     selected: usize,
     generation: u64,
     /// The search `items` came from: Enter pressed before the newest results arrive waits
@@ -1798,6 +1962,7 @@ impl QuickSearch {
             items: Vec::new(),
             index_building: false,
             index_off: false,
+            hub_message: None,
             selected: 0,
             generation: 0,
             items_generation: 0,
@@ -1879,9 +2044,16 @@ impl QuickSearch {
         let query = self.input.read(cx).value().to_string();
         let s = cx.global::<Settings>();
         let (engine, with_bookmarks, index_on, show_recent, mosaic_labels) = (s.web_search, s.quick_search_bookmarks, s.name_index, s.quick_search_recent, s.mosaic_context_enabled);
-        let work = cx.background_spawn(async move { search(&query, engine, with_bookmarks, index_on, show_recent, mosaic_labels) });
+        let mosaic = mosaic_query(&query).is_some();
         self._search = Some(cx.spawn(async move |this, cx| {
-            let found = work.await;
+            if mosaic {
+                cx.background_executor().timer(Duration::from_millis(120)).await;
+                let live = this.update(cx, |this, _| this.generation == generation).unwrap_or(false);
+                if !live {
+                    return;
+                }
+            }
+            let found = cx.background_spawn(async move { search(&query, engine, with_bookmarks, index_on, show_recent, mosaic_labels) }).await;
             let _ = this.update(cx, |this, cx| {
                 if this.generation != generation {
                     return;
@@ -1889,6 +2061,7 @@ impl QuickSearch {
                 this.items = found.items;
                 this.index_building = found.index_building;
                 this.index_off = found.index_off;
+                this.hub_message = found.hub_message;
                 this.items_generation = generation;
                 this.selected = selectable_index(&this.items, 0);
                 this.reveal = true;
@@ -2011,6 +2184,9 @@ impl QuickSearch {
             (Target::RecycleBin, _) => {
                 let msg = "shell:RecycleBinFolder".to_string();
                 cx.defer(move |cx| crate::workspace::route_ipc(msg, cx));
+            }
+            (target @ (Target::MosaicOwner { .. } | Target::MosaicFile { .. }), how) => {
+                activate_mosaic(target, how, self.hwnd, cx);
             }
         }
         // (an answer has nothing to preview: every way of choosing it copies and closes)
@@ -2172,6 +2348,49 @@ fn run_as_admin(target: Target) {
 #[cfg(not(windows))]
 fn run_as_admin(_target: Target) {}
 
+fn activate_mosaic(target: &Target, how: How, hwnd: isize, cx: &mut Context<QuickSearch>) {
+    let app_url = crate::mosaic_hub::hub_app_url();
+    match (mosaic_open(target, &app_url), how) {
+        (Some(MosaicOpen::Folder(path)), How::ShowInFolder) => {
+            let msg = format!("{}{}", crate::workspace::SELECT_HERE_PREFIX, path.display());
+            cx.defer(move |cx| crate::workspace::route_ipc(msg, cx));
+        }
+        (Some(MosaicOpen::Folder(path)), _) => {
+            let msg = path.display().to_string();
+            cx.defer(move |cx| crate::workspace::route_ipc(msg, cx));
+        }
+        (Some(MosaicOpen::File(path)), How::ShowInFolder) => {
+            let msg = format!("{}{}", crate::workspace::SELECT_HERE_PREFIX, path.display());
+            cx.defer(move |cx| crate::workspace::route_ipc(msg, cx));
+        }
+        (Some(MosaicOpen::File(path)), How::Preview) => {
+            rf_win::look::win::set_topmost(hwnd, false);
+            rf_win::look::win::allow_any_foreground();
+            crate::look::ipc::send(crate::look::ipc::Msg::Show(path, crate::look::ShowOpts::default()), true);
+        }
+        (Some(MosaicOpen::File(path)), _) => {
+            launch(move || {
+                if let Err(e) = rf_win::openrules::open(&path) {
+                    log::warn!("quick search: open {}: {e:#}", path.display());
+                }
+            });
+        }
+        (Some(MosaicOpen::Url(url)), _) => open_url(url),
+        (Some(MosaicOpen::Resolve { owner_type, owner_id, file_id, source }), _) => {
+            launch(move || {
+                let Some(client) = crate::mosaic_hub::hub_client_if_configured() else { return };
+                match client.open_resolved_url(&owner_type, &owner_id, &file_id, &source) {
+                    Ok(url) => {
+                        let _ = rf_win::shell::open(Path::new(&url));
+                    }
+                    Err(e) => log::warn!("quick search: Mosaic open: {e}"),
+                }
+            });
+        }
+        (None, _) => {}
+    }
+}
+
 fn open_url(url: String) {
     launch(move || {
         if let Err(e) = rf_win::shell::open(Path::new(&url)) {
@@ -2190,6 +2409,8 @@ fn drag_path(target: &Target) -> Option<PathBuf> {
     match target {
         // `rf_win::dnd::data_object` requires a parent folder, so drive roots (e.g. `C:\`) cannot be dragged as items.
         Target::Path { path, .. } if path.parent().is_some() => Some(path.clone()),
+        Target::MosaicFile { absolute_path: Some(path), .. } if path.parent().is_some() => Some(path.clone()),
+        Target::MosaicOwner { owner_folder: Some(path), .. } if path.parent().is_some() => Some(path.clone()),
         _ => None,
     }
 }
@@ -2249,9 +2470,21 @@ pub(crate) fn section_title(s: Section) -> &'static str {
         Section::Settings => t!("Ayarlar"),
         Section::Bookmarks => t!("Yer imleri"),
         Section::Web => t!("Web"),
+        Section::MosaicOwners => t!("Mosaic projeleri ve sınıfları"),
+        Section::MosaicContext => t!("Mosaic Context dosyaları"),
         // (no header: see `render`)
         Section::Calc => "",
     }
+}
+
+fn mosaic_path_icon(this: &QuickSearch, path: &Path, dir: bool, cx: &mut Context<QuickSearch>) -> Option<Arc<RenderImage>> {
+    let name = file_name(path);
+    let e = rf_core::Entry::new(&name, if dir { rf_core::EntryKind::Dir } else { rf_core::EntryKind::File }, 0, 0, 0, 0);
+    let parent = path.parent().map(Path::to_path_buf).unwrap_or_default();
+    this.images.update(cx, |c, cx| match dir {
+        true => c.found_folder_icon(&parent, &e, crate::image_cache::ICON_PX, cx),
+        false => c.icon_sized(&parent, &e, crate::image_cache::ICON_PX, cx),
+    })
 }
 
 impl QuickSearch {
@@ -2261,16 +2494,9 @@ impl QuickSearch {
                 let parsing = rf_win::apps::App { id: id.clone(), name: name.clone() }.parsing();
                 self.images.update(cx, |c, cx| c.shell_icon(&parsing, crate::image_cache::ICON_PX, cx))
             }
-            Target::Path { path, dir } => {
-                let name = file_name(path);
-                let e = rf_core::Entry::new(&name, if *dir { rf_core::EntryKind::Dir } else { rf_core::EntryKind::File }, 0, 0, 0, 0);
-                let parent = path.parent().map(Path::to_path_buf).unwrap_or_default();
-                self.images.update(cx, |c, cx| match dir {
-                    // (no attributes here: the folder itself is asked, so Downloads keeps its own icon, issue 5893)
-                    true => c.found_folder_icon(&parent, &e, crate::image_cache::ICON_PX, cx),
-                    false => c.icon_sized(&parent, &e, crate::image_cache::ICON_PX, cx),
-                })
-            }
+            Target::Path { path, dir } => mosaic_path_icon(self, path, *dir, cx),
+            Target::MosaicOwner { owner_folder: Some(path), .. } => mosaic_path_icon(self, path, true, cx),
+            Target::MosaicFile { absolute_path: Some(path), .. } => mosaic_path_icon(self, path, path.is_dir(), cx),
             _ => None,
         };
         let fallback = match &item.target {
@@ -2282,6 +2508,10 @@ impl QuickSearch {
             Target::Setting { .. } => L::Settings,
             Target::Calc { .. } => L::Copy,
             Target::RecycleBin => L::Trash,
+            Target::MosaicOwner { owner_folder: Some(_), .. } => L::Folder,
+            Target::MosaicOwner { .. } => L::Globe,
+            Target::MosaicFile { absolute_path: Some(_), .. } => L::File,
+            Target::MosaicFile { .. } => L::Globe,
         };
         let bar = self.bar;
         div()
@@ -2354,7 +2584,7 @@ impl Render for QuickSearch {
         let query = self.input.read(cx).value().to_string();
         let n = self.items.len();
         // (the bar: room above an answer, which has no title over it)
-        let mut list = v_flex().px_2().when(list_has_foot(bar, n, self.index_building), |d| d.pb_2()).when(bar && self.items.first().is_some_and(|i| i.section == Section::Calc), |d| d.pt_2());
+        let mut list = v_flex().px_2().when(list_has_foot(bar, n, self.index_building || self.hub_message.is_some()), |d| d.pb_2()).when(bar && self.items.first().is_some_and(|i| i.section == Section::Calc), |d| d.pt_2());
         let mut last: Option<Section> = None;
         let items = self.items.clone();
         // the selected row's place among the list's children (section headers in between)
@@ -2409,7 +2639,9 @@ impl Render for QuickSearch {
                 "\u{21b5}"
             } else if sel {
                 match &item.target {
-                    Target::Path { .. } => t!("Ctrl+Enter: klasörde göster"),
+                    Target::Path { .. } | Target::MosaicOwner { owner_folder: Some(_), .. } | Target::MosaicFile { absolute_path: Some(_), .. } => {
+                        t!("Ctrl+Enter: klasörde göster")
+                    }
                     _ => "Enter",
                 }
             } else {
@@ -2537,7 +2769,7 @@ impl Render for QuickSearch {
         let vh = window.viewport_size().height;
         let max_h = self.max_h;
         // what is left for the list under the search box, the notes and the key hints
-        let notes = if self.index_building || self.index_off { 26. } else { 0. };
+        let notes = if self.index_building || self.index_off || self.hub_message.is_some() { 26. } else { 0. };
         // (at most LIST_ROWS rows tall, then it scrolls: with the number of files raised to 60 the window grew to most of the
         // screen's height, issue 2287)
         let list_max = if bar { list_height_under(max_h - bar_look::FIELD_H - bar_look::FOOTER_H - 3., notes, titles).min(bar_look::LIST_MAX) } else { list_height(max_h, notes, titles) };
@@ -2692,12 +2924,15 @@ impl Render for QuickSearch {
                                     )
                                 }),
                         )
-                        .when(n > 0 || self.index_building, |d| d.child(div().h(px(1.)).w_full().bg(p.divider)))
+                        .when(n > 0 || self.index_building || self.hub_message.is_some(), |d| d.child(div().h(px(1.)).w_full().bg(p.divider)))
                         .when(self.index_building, |d| {
                             d.child(div().px_4().pt_2().text_xs().text_color(p.text_tertiary).child(t!("Dosya dizini hazırlanıyor: bazı dosyalar henüz çıkmayabilir")))
                         })
                         .when(self.index_off && n > 0, |d| {
                             d.child(div().px_4().pt_2().text_xs().text_color(p.text_tertiary).child(t!("Dosya araması kapalı: Ayarlar'da ad dizinini açın")))
+                        })
+                        .when_some(self.hub_message.clone(), |d, msg| {
+                            d.child(div().px_4().pt_2().text_xs().text_color(p.text_tertiary).child(msg))
                         })
                         // (the list itself is the scrolled element: the scroll handle indexes its children, the section
                         // titles and the rows, so bringing the selected row into view works past the first one, issue 2287)
@@ -3405,5 +3640,88 @@ mod installed_tests {
         assert!(!super::blocked_by_fullscreen(false, false));
         assert!(!super::blocked_by_fullscreen(true, true));
         assert!(!super::blocked_by_fullscreen(true, false));
+    }
+}
+
+#[cfg(test)]
+mod mosaic_search_tests {
+    use std::path::PathBuf;
+
+    use super::{mosaic_file_detail, mosaic_items, mosaic_open, mosaic_query, MosaicOpen, Section, Target};
+    use rf_mosaic::hub::parse_search;
+
+    const SEARCH: &str = include_str!("../../rf-mosaic/tests/fixtures/hub_search.json");
+
+    #[test]
+    fn mosaic_prefix_needs_m_then_space_or_end() {
+        assert_eq!(mosaic_query("m syllabus"), Some("syllabus"));
+        assert_eq!(mosaic_query("m "), Some(""));
+        assert_eq!(mosaic_query("m"), Some(""));
+        assert_eq!(mosaic_query("msyllabus"), None);
+        assert_eq!(mosaic_query("M syllabus"), None);
+        assert_eq!(mosaic_query("syllabus"), None);
+        assert_eq!(mosaic_query(""), None);
+    }
+
+    #[test]
+    fn search_rows_use_owner_and_file_sections() {
+        let found = parse_search(SEARCH).unwrap();
+        let items = mosaic_items(&found);
+        assert_eq!(items[0].section, Section::MosaicOwners);
+        assert_eq!(items[0].title, "Hub Demo");
+        assert!(matches!(items[0].target, Target::MosaicOwner { ref id, .. } if id == "p-demo"));
+        assert_eq!(items[1].section, Section::MosaicContext);
+        assert_eq!(items[1].title, "Syllabus");
+        assert_eq!(items[1].detail, "Hub Demo · Week 1");
+        assert_eq!(items[2].title, "notes.md");
+        assert_eq!(mosaic_file_detail("Hub Demo", ""), "Hub Demo");
+        assert_eq!(mosaic_file_detail("", "Week 1"), "Week 1");
+    }
+
+    #[test]
+    fn open_rules_prefer_folder_path_then_url() {
+        let owner = Target::MosaicOwner {
+            owner_type: "project".into(),
+            id: "p-demo".into(),
+            owner_folder: Some(PathBuf::from(r"C:\Users\me\Documents\Mosaic\Projects\Hub Demo")),
+        };
+        assert_eq!(
+            mosaic_open(&owner, "http://localhost:3000"),
+            Some(MosaicOpen::Folder(PathBuf::from(r"C:\Users\me\Documents\Mosaic\Projects\Hub Demo")))
+        );
+        let remote = Target::MosaicOwner { owner_type: "class".into(), id: "101".into(), owner_folder: None };
+        assert_eq!(
+            mosaic_open(&remote, "http://localhost:3000"),
+            Some(MosaicOpen::Url("http://localhost:3000/school?course=101".into()))
+        );
+        let drive = Target::MosaicFile {
+            owner_type: "project".into(),
+            owner_id: "p-demo".into(),
+            file_id: "doc1".into(),
+            source: "drive".into(),
+            absolute_path: None,
+            open_url: Some("https://docs.google.com/document/d/doc1".into()),
+        };
+        assert_eq!(
+            mosaic_open(&drive, "http://localhost:3000"),
+            Some(MosaicOpen::Url("https://docs.google.com/document/d/doc1".into()))
+        );
+        let unresolved = Target::MosaicFile {
+            owner_type: "project".into(),
+            owner_id: "p-demo".into(),
+            file_id: "doc1".into(),
+            source: "drive".into(),
+            absolute_path: None,
+            open_url: None,
+        };
+        assert_eq!(
+            mosaic_open(&unresolved, "http://localhost:3000"),
+            Some(MosaicOpen::Resolve {
+                owner_type: "project".into(),
+                owner_id: "p-demo".into(),
+                file_id: "doc1".into(),
+                source: "drive".into(),
+            })
+        );
     }
 }

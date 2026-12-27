@@ -160,6 +160,8 @@ gpui::actions!(
         SortSizeLargestFirst,
         SortSizeSmallestFirst,
         ToggleFilter,
+        /// The Mosaic web app for the project or class folder being viewed (hub owner-root overlay).
+        OpenMosaicOwner,
     ]
 );
 
@@ -542,6 +544,7 @@ fn bind(cx: &mut App) {
         KeyBinding::new("ctrl-shift-f", ToggleFilter, None),
         KeyBinding::new("ctrl-h", ToggleHidden, None),
         KeyBinding::new("ctrl-shift-`", OpenTerminal, None),
+        KeyBinding::new("ctrl-shift-m", OpenMosaicOwner, f),
     ]);
     bind_layout_shifted(cx);
     bind_layout_digits(cx);
